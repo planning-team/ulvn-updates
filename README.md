@@ -35,6 +35,9 @@ ULVN builds a navigable topological graph directly from unordered RGB images,
 then performs vision-only localization, planning, and dynamic replanning without
 odometry, depth, LiDAR, or temporal capture priors.
 
+> **Modernized Deployment Stack (`uv`, `pixi`, `.topograph`, Web UI, ONNX/TensorRT, ROS 2, Rootless Docker):**
+> See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for the updated infrastructure, single-file `.topograph` maps, mapping Web UI, ONNX/TensorRT VPR runtime, and ROS 2 launch instructions.
+
 ---
 
 This repository contains research code for navigation from unordered visual

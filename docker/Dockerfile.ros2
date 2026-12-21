@@ -1,0 +1,43 @@
+FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
+
+ARG ROS_DISTRO=lyrical
+ARG UID=1000
+ARG GID=1000
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    ROS_DISTRO=${ROS_DISTRO} \
+    ULVN_MODELS_DIR=/var/cache/ulvn/models \
+    ULVN_TRT_CACHE_DIR=/var/cache/ulvn/trt \
+    ROS_LOG_DIR=/tmp/ros_log
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/prefix-dev/pixi:latest /usr/local/bin/pixi /usr/local/bin/pixi
+
+RUN groupadd -g "${GID}" -o rosuser || true \
+    && useradd -m -u "${UID}" -g "${GID}" -o -s /bin/bash rosuser
+
+WORKDIR /app
+
+COPY pyproject.toml README.md ./
+COPY ulvn_core ./ulvn_core
+COPY ros2/pixi.toml ros2/pixi.lock ./ros2/
+COPY ros2/scripts ./ros2/scripts
+COPY ros2/src ./ros2/src
+
+RUN mkdir -p /data /var/cache/ulvn/models /var/cache/ulvn/trt /home/rosuser/.cache \
+    && chown -R "${UID}:${GID}" /app /data /var/cache/ulvn /home/rosuser
+
+USER ${UID}:${GID}
+
+WORKDIR /app/ros2
+RUN pixi install -e "${ROS_DISTRO}" \
+    && pixi run -e "${ROS_DISTRO}" build
+
+ENTRYPOINT ["/bin/bash", "-c", "eval \"$(pixi shell-hook -e ${ROS_DISTRO})\" && source /app/ros2/install/setup.bash && exec \"$@\"", "--"]
+CMD ["ros2", "launch", "ulvn_ros2", "ulvn_planner.launch.py"]

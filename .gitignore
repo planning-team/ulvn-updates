@@ -61,3 +61,7 @@ config/robot.yaml
 Thumbs.db
 .idea/
 .vscode/
+
+cache/
+ros2/install/
+ros2/log/

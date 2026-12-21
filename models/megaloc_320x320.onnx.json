@@ -1,0 +1,26 @@
+{
+  "arch": "megaloc",
+  "logical_img_size": [
+    320,
+    320
+  ],
+  "model_input_size": [
+    322,
+    322
+  ],
+  "resize_before_norm": true,
+  "output_dim": 8448,
+  "mean": [
+    0.485,
+    0.456,
+    0.406
+  ],
+  "std": [
+    0.229,
+    0.224,
+    0.225
+  ],
+  "opset": 17,
+  "static_batch": true,
+  "sha256": "31816420abf38826e1e73076233a9f5bcaf89682ce7f6f6ee84d0a41c7033461"
+}

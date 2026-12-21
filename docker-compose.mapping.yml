@@ -1,0 +1,57 @@
+services:
+  mapping-web:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.mapping
+      args:
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
+    image: ulvn-mapping:latest
+    user: "${UID:-1000}:${GID:-1000}"
+    ports:
+      - "8000:8000"
+    environment:
+      TORCH_HOME: /var/cache/ulvn/torch
+      HF_HOME: /var/cache/ulvn/hf
+      MPLCONFIGDIR: /tmp/matplotlib
+      ULVN_JOBS_DIR: /outputs/web_jobs
+    volumes:
+      - "${ULVN_OUTPUTS_DIR:-./outputs}:/outputs:rw"
+      - "${ULVN_TORCH_CACHE_DIR:-./cache/torch}:/var/cache/ulvn/torch:rw"
+      - "${ULVN_HF_CACHE_DIR:-./cache/hf}:/var/cache/ulvn/hf:rw"
+      - "${ULVN_DATA_DIR:-./data}:/data:ro"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  mapping-cli:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.mapping
+      args:
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
+    image: ulvn-mapping:latest
+    user: "${UID:-1000}:${GID:-1000}"
+    profiles: ["cli"]
+    environment:
+      TORCH_HOME: /var/cache/ulvn/torch
+      HF_HOME: /var/cache/ulvn/hf
+      MPLCONFIGDIR: /tmp/matplotlib
+    volumes:
+      - "${ULVN_OUTPUTS_DIR:-./outputs}:/outputs:rw"
+      - "${ULVN_TORCH_CACHE_DIR:-./cache/torch}:/var/cache/ulvn/torch:rw"
+      - "${ULVN_HF_CACHE_DIR:-./cache/hf}:/var/cache/ulvn/hf:rw"
+      - "${ULVN_DATA_DIR:-./data}:/data:ro"
+    entrypoint: ["uv", "run", "--no-sync"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

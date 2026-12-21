@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ULVN Mapping Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="badge">ULVN</span>
+      <h1>Topological Map Builder</h1>
+    </div>
+    <div id="device-badge" class="device-badge">Detecting device...</div>
+  </header>
+
+  <main class="container">
+    <section class="card upload-card">
+      <h2>1. Input Data &amp; Parameters</h2>
+      <form id="job-form">
+        <div id="dropzone" class="dropzone" tabindex="0">
+          <input id="file-input" type="file" multiple hidden
+                 accept=".png,.jpg,.jpeg,.bmp,.webp,.mp4,.zip,.tar,.gz,.tgz,.bz2,.xz" />
+          <p class="drop-title">Drag &amp; drop images, a <code>.mp4</code> video, or a <code>.zip</code>/<code>.tar*</code> archive</p>
+          <p class="drop-sub">or <button type="button" id="browse-btn" class="link-btn">browse files</button></p>
+          <div id="file-summary" class="file-summary hidden"></div>
+        </div>
+
+        <div id="upload-progress-wrap" class="progress-wrap hidden">
+          <div class="progress-label">
+            <span>Uploading...</span>
+            <span id="upload-pct">0%</span>
+          </div>
+          <div class="progress-bar"><div id="upload-fill" class="progress-fill"></div></div>
+        </div>
+
+        <div id="video-options" class="param-group hidden">
+          <h3>Video Extraction Options</h3>
+          <div class="grid">
+            <label>
+              Video FPS (0 = frame step)
+              <input type="number" step="0.1" min="0" name="video_fps" id="video_fps" value="1.0" />
+            </label>
+            <label>
+              Frame Step
+              <input type="number" min="1" name="video_frame_step" id="video_frame_step" value="1" />
+            </label>
+            <label>
+              Max Frames (0 = unlimited)
+              <input type="number" min="0" name="video_max_frames" id="video_max_frames" value="0" />
+            </label>
+          </div>
+        </div>
+
+        <div class="param-group">
+          <h3>Mapping Parameters</h3>
+          <div class="grid">
+            <label>
+              Output Name (.topograph)
+              <input type="text" name="output_name" id="output_name" placeholder="auto from input" />
+            </label>
+            <label>
+              VPR Architecture
+              <select name="arch" id="arch">
+                <option value="megaloc" selected>megaloc (8448-dim)</option>
+                <option value="dinov2_vits14">dinov2_vits14</option>
+                <option value="dinov2_vitb14">dinov2_vitb14</option>
+                <option value="resnet50">resnet50</option>
+                <option value="resnet18">resnet18</option>
+              </select>
+            </label>
+            <label>
+              Image Width
+              <input type="number" min="32" name="img_width" id="img_width" value="320" />
+            </label>
+            <label>
+              Image Height
+              <input type="number" min="32" name="img_height" id="img_height" value="320" />
+            </label>
+            <label>
+              Batch Size
+              <input type="number" min="1" name="batch_size" id="batch_size" value="128" />
+            </label>
+            <label>
+              Device
+              <select name="device" id="device">
+                <option value="auto" selected>auto</option>
+                <option value="cuda">cuda</option>
+                <option value="cpu">cpu</option>
+              </select>
+            </label>
+            <label>
+              FAISS Index Type
+              <select name="index_type" id="index_type">
+                <option value="flat" selected>flat (recommended)</option>
+                <option value="hnsw">hnsw (unsafe: range_search)</option>
+                <option value="ivfpq">ivfpq</option>
+              </select>
+              <span id="warn-index-type" class="inline-warn hidden">
+                Warning: FAISS IndexHNSWFlat does not support range_search and will fail.
+              </span>
+            </label>
+            <label>
+              LightGlue Threads
+              <input type="number" min="1" name="num_threads" id="num_threads" value="1" />
+              <span id="warn-num-threads" class="inline-warn hidden">
+                Warning: num_threads &gt; 1 can cause GPU cuDNN races or CPU OpenMP deadlocks.
+              </span>
+            </label>
+            <label>
+              Add-back Threshold
+              <input type="number" min="0" name="add_back_threshold" id="add_back_threshold" value="300" />
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" name="binary_matrix" id="binary_matrix" />
+              Binary Adjacency Matrix
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" name="skip_prune" id="skip_prune" />
+              Skip MSF Graph Pruning
+            </label>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button type="submit" id="submit-btn" class="primary-btn" disabled>Start Mapping Job</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="card jobs-card">
+      <div class="jobs-header">
+        <h2>2. Mapping Jobs</h2>
+        <button type="button" id="refresh-btn" class="secondary-btn">Refresh</button>
+      </div>
+      <div id="jobs-list" class="jobs-list">
+        <p class="muted">No jobs yet.</p>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

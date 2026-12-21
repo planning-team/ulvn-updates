@@ -41,13 +41,37 @@ def resolve_image_paths(paths: List[str], image_root: Optional[PathLike] = None)
     return resolved
 
 
+def load_topomap_from_topograph(topograph_path: PathLike) -> TopomapData:
+    """Load descriptors, adjacency matrix, and canonical image names from a `.topograph` file."""
+
+    from .topograph import TopographReader
+
+    with TopographReader(topograph_path) as reader:
+        return TopomapData(
+            descriptors=reader.descriptors,
+            adjacency_matrix=reader.adjacency_matrix,
+            image_paths=reader.image_names,
+        )
+
+
 def load_topomap(
-    descriptors_path: PathLike,
-    adjacency_matrix_path: PathLike,
+    descriptors_path: Optional[PathLike] = None,
+    adjacency_matrix_path: Optional[PathLike] = None,
     image_paths_file: Optional[PathLike] = None,
     image_root: Optional[PathLike] = None,
+    *,
+    topograph_path: Optional[PathLike] = None,
 ) -> TopomapData:
     """Load and validate the aligned topological navigation artifacts."""
+
+    if topograph_path is not None:
+        return load_topomap_from_topograph(topograph_path)
+    if descriptors_path is not None and str(descriptors_path).endswith(".topograph"):
+        return load_topomap_from_topograph(descriptors_path)
+    if descriptors_path is None or adjacency_matrix_path is None:
+        raise ValueError(
+            "Provide either topograph_path or both descriptors_path and adjacency_matrix_path."
+        )
 
     descriptors = np.load(descriptors_path).astype(np.float32)
     adjacency = np.load(adjacency_matrix_path)

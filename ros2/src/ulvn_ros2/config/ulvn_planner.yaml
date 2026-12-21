@@ -1,0 +1,25 @@
+ulvn_planner_node:
+  ros__parameters:
+    topograph_path: ""
+    onnx_model_path: ""
+    models_dir: "models"
+    trt_cache_dir: "cache/trt"
+    inference_backend: "auto"
+    trt_fp16: true
+    device_id: 0
+    image_topic: "/camera/image_raw"
+    image_qos_reliability: "best_effort"
+    rate_hz: 10.0
+    n_ahead: 2
+    edge_cost: "unweighted"
+    replan_if_offpath: true
+    bpl_max_steps: 3
+    bpl_delta: 5.0
+    goal_node_id: -1
+    goal_image_name: ""
+    goal_image_path: ""
+    subgoal_publish_mode: "name"
+    subgoal_name_topic: "/ulvn/subgoal_name"
+    subgoal_image_topic: "/ulvn/subgoal_image"
+    thumbnail_max_size: 256
+    global_goal_thumbnail_source: "input"

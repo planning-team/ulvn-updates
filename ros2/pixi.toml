@@ -1,0 +1,46 @@
+[workspace]
+name = "ulvn-ros2"
+platforms = ["linux-64"]
+channels = ["https://prefix.dev/conda-forge"]
+
+[activation]
+scripts = ["scripts/setup_trt_env.sh"]
+
+[dependencies]
+python = "3.12.*"
+numpy = ">=1.26,<3"
+pillow = ">=10.0"
+pyyaml = "*"
+pydantic = ">=2.7"
+colcon-common-extensions = "*"
+setuptools = "<80"
+pytest = "*"
+
+[pypi-dependencies]
+# CUDA 12.x TensorRT + ORT (avoids conda-forge onnxruntime-ep-tensorrt cuda134 mismatch with driver 13.2)
+onnxruntime-gpu = { version = ">=1.20,<1.26", extras = ["cuda", "cudnn"] }
+tensorrt-cu12 = ">=10.0,<11.0"
+ulvn-core = { path = "..", editable = true }
+
+[feature.lyrical]
+channels = ["https://prefix.dev/robostack-lyrical"]
+dependencies = { ros-lyrical-ros-base = "*", ros-lyrical-rclpy = "*", ros-lyrical-sensor-msgs = "*", ros-lyrical-std-msgs = "*", ros-lyrical-launch = "*", ros-lyrical-launch-ros = "*" }
+
+[feature.kilted]
+channels = ["https://prefix.dev/robostack-kilted"]
+dependencies = { ros-kilted-ros-base = "*", ros-kilted-rclpy = "*", ros-kilted-sensor-msgs = "*", ros-kilted-std-msgs = "*", ros-kilted-launch = "*", ros-kilted-launch-ros = "*" }
+
+[feature.jazzy]
+channels = ["https://prefix.dev/robostack-jazzy"]
+dependencies = { ros-jazzy-ros-base = "*", ros-jazzy-rclpy = "*", ros-jazzy-sensor-msgs = "*", ros-jazzy-std-msgs = "*", ros-jazzy-launch = "*", ros-jazzy-launch-ros = "*" }
+
+[environments]
+default = { features = ["lyrical"] }
+lyrical = { features = ["lyrical"] }
+kilted = { features = ["kilted"] }
+jazzy = { features = ["jazzy"] }
+
+[tasks]
+build = "colcon build --symlink-install --base-paths src"
+run-planner = { cmd = "bash -c 'source install/setup.bash && ros2 launch ulvn_ros2 ulvn_planner.launch.py'", depends-on = ["build"] }
+run-replay = { cmd = "bash -c 'source install/setup.bash && ros2 run ulvn_ros2 ulvn_replay'", depends-on = ["build"] }

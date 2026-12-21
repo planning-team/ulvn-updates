@@ -1,0 +1,43 @@
+FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
+
+ARG UID=1000
+ARG GID=1000
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy \
+    TORCH_HOME=/var/cache/ulvn/torch \
+    HF_HOME=/var/cache/ulvn/hf \
+    MPLCONFIGDIR=/tmp/matplotlib
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    libgl1 \
+    libglib2.0-0 \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+
+RUN groupadd -g "${GID}" -o appuser || true \
+    && useradd -m -u "${UID}" -g "${GID}" -o -s /bin/bash appuser
+
+WORKDIR /app
+
+COPY pyproject.toml uv.lock README.md ./
+RUN mkdir -p ulvn_core ulvn_mapping ulvn_web scripts \
+    && touch ulvn_core/__init__.py ulvn_mapping/__init__.py ulvn_web/__init__.py scripts/__init__.py \
+    && uv sync --frozen --no-dev --extra mapping --extra web --extra export
+
+COPY . /app
+
+RUN mkdir -p /data /outputs /var/cache/ulvn/torch /var/cache/ulvn/hf /home/appuser/.cache \
+    && chown -R "${UID}:${GID}" /app /data /outputs /var/cache/ulvn /home/appuser
+
+USER ${UID}:${GID}
+
+EXPOSE 8000
+
+CMD ["uv", "run", "--no-sync", "ulvn-map-web", "--host", "0.0.0.0", "--port", "8000"]

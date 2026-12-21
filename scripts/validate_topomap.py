@@ -14,6 +14,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from ulvn_core.io import load_topomap
+from ulvn_core.topograph import TopographReader
 
 
 def _count_missing(paths: List[str]) -> int:
@@ -21,6 +22,15 @@ def _count_missing(paths: List[str]) -> int:
 
 
 def validate(args: argparse.Namespace) -> Dict[str, Any]:
+    if args.topograph is not None:
+        with TopographReader(args.topograph) as reader:
+            return reader.validate()
+
+    if not args.descriptors_path or not args.adjacency_matrix_path:
+        raise SystemExit(
+            "Provide --topograph <file.topograph> or both --descriptors-path and --adjacency-matrix-path."
+        )
+
     topomap = load_topomap(
         descriptors_path=args.descriptors_path,
         adjacency_matrix_path=args.adjacency_matrix_path,
@@ -77,8 +87,9 @@ def validate(args: argparse.Namespace) -> Dict[str, Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Validate ULVN topological map artifacts.")
-    parser.add_argument("--descriptors-path", required=True, help="Path to [N, D] descriptor .npy file.")
-    parser.add_argument("--adjacency-matrix-path", required=True, help="Path to [N, N] adjacency .npy file.")
+    parser.add_argument("--topograph", default=None, help="Path to self-contained .topograph file.")
+    parser.add_argument("--descriptors-path", default=None, help="Path to [N, D] descriptor .npy file.")
+    parser.add_argument("--adjacency-matrix-path", default=None, help="Path to [N, N] adjacency .npy file.")
     parser.add_argument("--image-paths-file", default=None, help="Optional text file with one node image path per line.")
     parser.add_argument("--image-root", default=None, help="Optional root used to resolve relative image paths.")
     parser.add_argument("--require-images", action="store_true", help="Fail if image paths are missing or not provided.")
