@@ -2,8 +2,8 @@ ulvn_planner_node:
   ros__parameters:
     topograph_path: ""
     onnx_model_path: ""
-    models_dir: "models"
-    trt_cache_dir: "cache/trt"
+    models_dir: ""
+    trt_cache_dir: ""
     inference_backend: "auto"
     trt_fp16: true
     device_id: 0

@@ -84,14 +84,24 @@ class UlvnPlannerNode(Node):
 
         onnx_path_str = str(self.get_parameter("onnx_model_path").value or os.environ.get("ULVN_ONNX_MODEL_PATH", "")).strip()
         if not onnx_path_str:
-            models_dir = Path(str(self.get_parameter("models_dir").value or "models"))
+            models_dir_str = str(self.get_parameter("models_dir").value or os.environ.get("ULVN_MODELS_DIR", "")).strip()
+            if models_dir_str:
+                models_dir = Path(models_dir_str)
+            elif Path("models").is_dir():
+                models_dir = Path("models")
+            elif Path("../models").is_dir():
+                models_dir = Path("../models")
+            else:
+                models_dir = Path("models")
             w, h = meta.vpr_img_size[0], meta.vpr_img_size[1]
             onnx_path_str = str(models_dir / f"{meta.vpr_arch}_{w}x{h}.onnx")
 
         backend = str(self.get_parameter("inference_backend").value)
         trt_fp16 = bool(self.get_parameter("trt_fp16").value)
         device_id = int(self.get_parameter("device_id").value)
-        trt_cache_dir = str(self.get_parameter("trt_cache_dir").value)
+        trt_cache_dir = str(self.get_parameter("trt_cache_dir").value or os.environ.get("ULVN_TRT_CACHE_DIR", "")).strip()
+        if not trt_cache_dir:
+            trt_cache_dir = "../cache/trt" if (Path("../models").is_dir() and not Path("models").is_dir()) else "cache/trt"
 
         self.vpr_runtime = OnnxVPRRuntime(
             onnx_path_str,

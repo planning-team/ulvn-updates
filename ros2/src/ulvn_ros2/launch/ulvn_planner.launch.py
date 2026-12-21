@@ -4,6 +4,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -23,6 +24,21 @@ def generate_launch_description():
                 description="Path to .topograph file.",
             ),
             DeclareLaunchArgument(
+                "onnx_model_path",
+                default_value=os.environ.get("ULVN_ONNX_MODEL_PATH", ""),
+                description="Optional explicit path to VPR .onnx model.",
+            ),
+            DeclareLaunchArgument(
+                "models_dir",
+                default_value=os.environ.get("ULVN_MODELS_DIR", ""),
+                description="Directory containing exported VPR .onnx models.",
+            ),
+            DeclareLaunchArgument(
+                "trt_cache_dir",
+                default_value=os.environ.get("ULVN_TRT_CACHE_DIR", ""),
+                description="Directory for persistent TensorRT engine/timing caches.",
+            ),
+            DeclareLaunchArgument(
                 "inference_backend",
                 default_value=os.environ.get("ULVN_INFERENCE_BACKEND", "auto"),
                 description="VPR inference backend (auto|tensorrt|cuda|cpu).",
@@ -31,6 +47,16 @@ def generate_launch_description():
                 "subgoal_publish_mode",
                 default_value=os.environ.get("ULVN_SUBGOAL_PUBLISH_MODE", "name"),
                 description="Subgoal output mode (name|image|both).",
+            ),
+            DeclareLaunchArgument(
+                "goal_node_id",
+                default_value=os.environ.get("ULVN_GOAL_NODE_ID", "-1"),
+                description="Optional startup goal node index (-1 = unset).",
+            ),
+            DeclareLaunchArgument(
+                "goal_image_name",
+                default_value=os.environ.get("ULVN_GOAL_IMAGE_NAME", ""),
+                description="Optional startup goal image name inside .topograph.",
             ),
             Node(
                 package="ulvn_ros2",
@@ -41,8 +67,15 @@ def generate_launch_description():
                     LaunchConfiguration("params_file"),
                     {
                         "topograph_path": LaunchConfiguration("topograph_path"),
+                        "onnx_model_path": LaunchConfiguration("onnx_model_path"),
+                        "models_dir": LaunchConfiguration("models_dir"),
+                        "trt_cache_dir": LaunchConfiguration("trt_cache_dir"),
                         "inference_backend": LaunchConfiguration("inference_backend"),
                         "subgoal_publish_mode": LaunchConfiguration("subgoal_publish_mode"),
+                        "goal_node_id": ParameterValue(
+                            LaunchConfiguration("goal_node_id"), value_type=int
+                        ),
+                        "goal_image_name": LaunchConfiguration("goal_image_name"),
                     },
                 ],
             ),
