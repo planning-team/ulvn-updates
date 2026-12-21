@@ -1200,10 +1200,28 @@ wheels = [
 [[package]]
 name = "tensorrt-cu12"
 version = "10.16.1.11"
-source = { registry = "https://pypi.org/simple" }
+source = { registry = "https://pypi.nvidia.com/" }
+resolution-markers = [
+    "sys_platform == 'linux'",
+]
 dependencies = [
     { name = "tensorrt-cu12-bindings" },
-    { name = "tensorrt-cu12-libs" },
+    { name = "tensorrt-cu12-libs", version = "10.16.1.11", source = { registry = "https://pypi.nvidia.com/" } },
+]
+sdist = { url = "https://pypi.nvidia.com/tensorrt-cu12/tensorrt_cu12-10.16.1.11.tar.gz", hash = "sha256:a044fe4a2e2e51fc205d806534102529c6f744402350b7730d221c99ffa6d269" }
+
+[[package]]
+name = "tensorrt-cu12"
+version = "10.16.1.11"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "sys_platform == 'win32'",
+    "sys_platform == 'emscripten'",
+    "sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+]
+dependencies = [
+    { name = "tensorrt-cu12-bindings" },
+    { name = "tensorrt-cu12-libs", version = "10.16.1.11", source = { registry = "https://pypi.org/simple" } },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/d5/a1/4841ac6b5e6d1d4a7f289013d359ed8479ec186a946e84446822cd4f5cc5/tensorrt_cu12-10.16.1.11.tar.gz", hash = "sha256:a044fe4a2e2e51fc205d806534102529c6f744402350b7730d221c99ffa6d269", size = 17921, upload-time = "2026-04-07T19:42:03.606Z" }
 
@@ -1219,7 +1237,23 @@ wheels = [
 [[package]]
 name = "tensorrt-cu12-libs"
 version = "10.16.1.11"
+source = { registry = "https://pypi.nvidia.com/" }
+resolution-markers = [
+    "sys_platform == 'linux'",
+]
+wheels = [
+    { url = "https://pypi.nvidia.com/tensorrt-cu12-libs/tensorrt_cu12_libs-10.16.1.11-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:8e45036efeb964d323231544442a73619201136ccc84392560254cc8f0d516e4" },
+]
+
+[[package]]
+name = "tensorrt-cu12-libs"
+version = "10.16.1.11"
 source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "sys_platform == 'win32'",
+    "sys_platform == 'emscripten'",
+    "sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+]
 sdist = { url = "https://files.pythonhosted.org/packages/56/9b/8d5b85c7cb7feaead7d462e81a4592a9d4ad3f581798f65ed34b765441f3/tensorrt_cu12_libs-10.16.1.11.tar.gz", hash = "sha256:53b45a3e82bead09638e7a3ddf4b927254b81fa0d924fe3fe594420a09ebf48b", size = 15757, upload-time = "2026-04-07T19:42:58.348Z" }
 
 [[package]]
@@ -1398,7 +1432,10 @@ export = [
     { name = "onnx" },
     { name = "onnxruntime-gpu", extra = ["cuda", "cudnn"] },
     { name = "onnxscript" },
-    { name = "tensorrt-cu12" },
+    { name = "tensorrt-cu12", version = "10.16.1.11", source = { registry = "https://pypi.nvidia.com/" }, marker = "sys_platform == 'linux'" },
+    { name = "tensorrt-cu12", version = "10.16.1.11", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
+    { name = "tensorrt-cu12-libs", version = "10.16.1.11", source = { registry = "https://pypi.nvidia.com/" }, marker = "sys_platform == 'linux'" },
+    { name = "tensorrt-cu12-libs", version = "10.16.1.11", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
 ]
 mapping = [
     { name = "faiss-cpu" },
@@ -1449,7 +1486,10 @@ requires-dist = [
     { name = "safetensors", marker = "extra == 'mapping'" },
     { name = "scikit-learn", marker = "extra == 'mapping'" },
     { name = "seaborn", marker = "extra == 'mapping'" },
-    { name = "tensorrt-cu12", marker = "extra == 'export'", specifier = ">=10.0,<11.0" },
+    { name = "tensorrt-cu12", marker = "sys_platform == 'linux' and extra == 'export'", specifier = ">=10.0,<11.0", index = "https://pypi.nvidia.com/" },
+    { name = "tensorrt-cu12", marker = "sys_platform != 'linux' and extra == 'export'", specifier = ">=10.0,<11.0" },
+    { name = "tensorrt-cu12-libs", marker = "sys_platform == 'linux' and extra == 'export'", specifier = ">=10.0,<11.0", index = "https://pypi.nvidia.com/" },
+    { name = "tensorrt-cu12-libs", marker = "sys_platform != 'linux' and extra == 'export'", specifier = ">=10.0,<11.0" },
     { name = "torch", marker = "sys_platform == 'linux' and extra == 'mapping'", index = "https://download.pytorch.org/whl/cu126", conflict = { package = "ulvn-core", extra = "mapping" } },
     { name = "torch", marker = "sys_platform != 'linux' and extra == 'mapping'" },
     { name = "torchvision", marker = "sys_platform == 'linux' and extra == 'mapping'", index = "https://download.pytorch.org/whl/cu126", conflict = { package = "ulvn-core", extra = "mapping" } },
