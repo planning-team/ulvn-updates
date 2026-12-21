@@ -78,6 +78,46 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_TRUSTED_TORCH_HUB_REPOS = (
+    "gmberton_MegaLoc",
+    "facebookresearch_dinov2",
+)
+
+
+def _ensure_torch_hub_trusted_repos() -> None:
+    """Pre-populate PyTorch Hub's `trusted_list` so headless CLI/Web UI jobs never prompt."""
+
+    try:
+        import torch.hub
+
+        hub_dir = Path(torch.hub.get_dir())
+    except Exception:
+        torch_home = os.environ.get("TORCH_HOME")
+        if torch_home:
+            hub_dir = Path(torch_home) / "hub"
+        else:
+            xdg = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+            hub_dir = Path(xdg) / "torch" / "hub"
+
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    trusted_file = hub_dir / "trusted_list"
+    existing: List[str] = []
+    if trusted_file.is_file():
+        existing = [
+            line.strip()
+            for line in trusted_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    missing = [repo for repo in _TRUSTED_TORCH_HUB_REPOS if repo not in existing]
+    if missing:
+        with trusted_file.open("a", encoding="utf-8") as f:
+            if trusted_file.stat().st_size > 0:
+                f.write("\n")
+            for repo in missing:
+                f.write(f"{repo}\n")
+
+
 def _resolve_device(requested: str) -> str:
     req = requested.lower()
     if req == "cpu":
@@ -149,6 +189,7 @@ def _run_streaming_subprocess(
         cmd,
         cwd=str(REPO_ROOT),
         env=env,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         bufsize=0,
@@ -274,6 +315,8 @@ def run_mapping_pipeline(
 
         # Stage 2: Encode (5-25%)
         if not config.skip_encode:
+            if not config.dry_run:
+                _ensure_torch_hub_trusted_repos()
             emit("encode", 0.0, 5.0, f"Encoding images with {config.arch} on {resolved_device}...")
 
             def _on_encode_line(line: str) -> None:
