@@ -6,7 +6,7 @@ This guide documents the modernized deployment infrastructure added on top of th
 
 | Area | Legacy Research Workflow | Modernized Deployment Stack |
 | :--- | :--- | :--- |
-| **Dependency management** | Unpinned Conda `environment.yml` (prone to CPU-only PyTorch fallback) | **`uv`** (`pyproject.toml` + `uv.lock`, Python 3.12, explicit CUDA 12.6 PyTorch) for mapping/web/export; **`pixi`** (`ros2/pixi.toml`, RoboStack Lyrical default, Kilted/Jazzy ready) for ROS 2 |
+| **Dependency management** | Unpinned Conda `environment.yml` (prone to CPU-only PyTorch fallback) | **`uv`** (`pyproject.toml` + `uv.lock`, Python 3.12, explicit CUDA 12.8 PyTorch supporting `sm_75`/`sm_80`/`sm_120`) for mapping/web/export; **`pixi`** (`ros2/pixi.toml`, RoboStack Lyrical default, Kilted/Jazzy ready) for ROS 2 |
 | **Map artifact** | Loose files (`data_features.npy`, `adjacency_matrix.npy`, `data_paths.txt`, source image folder, `index.faiss`) | Single self-contained SQLite3 **`.topograph`** file (`ulvn_core/topograph.py`) bundling metadata, descriptors, pruned/raw adjacency matrices, original node images, and visualization PNGs |
 | **Mapping inputs & UI** | CLI directory-only (`--index-type hnsw`, `--num-threads 10`) | Safe defaults (`--index-type flat`, `--num-threads 1`), multi-format ingestion (image folder, multi-image list, `.mp4` video, `.zip`/`.tar*` archives), and a **FastAPI Web UI** (`ulvn_web/`) with persistent SQLite jobs & reconnectable SSE logs |
 | **Online VPR inference** | PyTorch `torch.hub` at runtime inside ROS | PyTorch-free **`OnnxVPRRuntime`** (`ulvn_core/vpr_runtime.py`) running exported ONNX models via **ONNX Runtime + TensorRT** (with persistent `.engine` caching) |

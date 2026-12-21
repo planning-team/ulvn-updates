@@ -59,8 +59,8 @@ ulvn-validate = "scripts.validate_topomap:main"
 packages = ["ulvn_core", "ulvn_mapping", "ulvn_web", "scripts"]
 
 [[tool.uv.index]]
-name = "pytorch-cu126"
-url = "https://download.pytorch.org/whl/cu126"
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
 [[tool.uv.index]]
@@ -75,10 +75,10 @@ explicit = true
 
 [tool.uv.sources]
 torch = [
-    { index = "pytorch-cu126", extra = "mapping", marker = "sys_platform == 'linux'" },
+    { index = "pytorch-cu128", extra = "mapping", marker = "sys_platform == 'linux'" },
 ]
 torchvision = [
-    { index = "pytorch-cu126", extra = "mapping", marker = "sys_platform == 'linux'" },
+    { index = "pytorch-cu128", extra = "mapping", marker = "sys_platform == 'linux'" },
 ]
 tensorrt-cu12 = [
     { index = "nvidia", marker = "sys_platform == 'linux'" },
