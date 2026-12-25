@@ -118,16 +118,20 @@ def test_vint_onnx_and_trt_accuracy(model_name: str, ckpt_rel: str, cfg_rel: str
     assert not trainer.checkpoint_missing_keys
     assert not trainer.checkpoint_unexpected_keys
 
+    is_ampere_plus = torch.cuda.get_device_capability()[0] >= 8
     imgs = sorted(TEST_SEQ_DIR.glob("*.jpg"))[:12] if TEST_SEQ_DIR.is_dir() else []
     res = verify_vint_export(
         trainer=trainer,
         manifest_path=manifest_path,
         image_paths=imgs,
         verify_trt=True,
+        verify_trt_fp16=is_ampere_plus,
+        strict_fp16=is_ampere_plus,
         trt_cache_dir=REPO_ROOT / "cache" / "trt",
     )
     assert res["trt_fp32"]["provider"] == "TensorrtExecutionProvider"
-    assert res["trt_fp16"]["provider"] == "TensorrtExecutionProvider"
+    if is_ampere_plus:
+        assert res["trt_fp16"]["provider"] == "TensorrtExecutionProvider"
 
 
 @pytest.mark.parametrize(
@@ -157,22 +161,26 @@ def test_nomad_onnx_and_trt_accuracy_and_dynamic_samples(
     assert not trainer.checkpoint_missing_keys
     assert not trainer.checkpoint_unexpected_keys
 
+    is_ampere_plus = torch.cuda.get_device_capability()[0] >= 8
     imgs = sorted(TEST_SEQ_DIR.glob("*.jpg"))[:12] if TEST_SEQ_DIR.is_dir() else []
     res = verify_nomad_export(
         trainer=trainer,
         manifest_path=manifest_path,
         image_paths=imgs,
         verify_trt=True,
+        verify_trt_fp16=is_ampere_plus,
+        strict_fp16=is_ampere_plus,
         trt_cache_dir=REPO_ROOT / "cache" / "trt",
         num_samples=8,
     )
     assert "TensorrtExecutionProvider" in res["trt_fp32"]["provider"]
-    assert "TensorrtExecutionProvider" in res["trt_fp16"]["provider"]
+    if is_ampere_plus:
+        assert "TensorrtExecutionProvider" in res["trt_fp16"]["provider"]
 
     rt = OnnxNoMaDRuntime(
         manifest_path,
         backend="tensorrt",
-        fp16=True,
+        fp16=False,
         trt_cache_dir=REPO_ROOT / "cache" / "trt",
         warmup=True,
     )

@@ -16,6 +16,7 @@ services:
       ULVN_MODELS_DIR: /var/cache/ulvn/models
       ULVN_TRT_CACHE_DIR: /var/cache/ulvn/trt
       ULVN_INFERENCE_BACKEND: ${ULVN_INFERENCE_BACKEND:-auto}
+      ULVN_TRT_FP16: ${ULVN_TRT_FP16:-false}
       ULVN_IMAGE_TOPIC: ${ULVN_IMAGE_TOPIC:-/camera/image_raw}
       ULVN_SUBGOAL_PUBLISH_MODE: ${ULVN_SUBGOAL_PUBLISH_MODE:-name}
       ULVN_GOAL_NODE_ID: ${ULVN_GOAL_NODE_ID:--1}
@@ -51,6 +52,7 @@ services:
       ULVN_MODELS_DIR: /var/cache/ulvn/models
       ULVN_TRT_CACHE_DIR: /var/cache/ulvn/trt
       ULVN_INFERENCE_BACKEND: ${ULVN_INFERENCE_BACKEND:-auto}
+      ULVN_TRT_FP16: ${ULVN_TRT_FP16:-false}
       ULVN_IMAGE_TOPIC: ${ULVN_IMAGE_TOPIC:-/camera/image_raw}
       ULVN_LOCAL_PLANNER_MODEL: ${ULVN_LOCAL_PLANNER_MODEL:-nomad_ulvn}
       ULVN_SUBGOAL_INPUT_MODE: ${ULVN_SUBGOAL_INPUT_MODE:-topograph}

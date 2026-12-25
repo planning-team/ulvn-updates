@@ -276,14 +276,11 @@ You do **not** run a separate `trtexec` step — ONNX Runtime's `TensorrtExecuti
    - **Cold build (first time on a GPU architecture, e.g. `sm80`):** TensorRT profiles tactics across EfficientNet's conv layers and saves `TensorrtExecutionProvider_TRTKernel_*.engine` + `TensorrtExecutionProvider_cache_sm*.timing` into `ULVN_TRT_CACHE_DIR`. The very first EfficientNet model takes ~2–3 minutes; subsequent models sharing the same timing cache compile much faster.
    - **Warm startup (cached):** Subsequent startups (including inside Docker when `./cache/trt` is bind-mounted to `/var/cache/ulvn/trt`) load the cached `.engine` in **~1–2 seconds**.
    - **GPU portability:** `.engine` files are tied to the GPU SM architecture and TensorRT version. If you move to a different GPU (e.g. Jetson Orin / RTX 4090 / RTX 5090), simply mount an empty `cache/trt` directory and TensorRT will rebuild engines for that GPU automatically from the same `.onnx` files.
-3. **Verified TensorRT Precision & Latency (NVIDIA A100 80GB):**
-   - **ViNT (`vint_ulvn` & `vint_original`):**
-     - TensorRT FP32: **~4.3 ms/infer**, `max_xy_err <= 1e-6` vs PyTorch.
-     - TensorRT FP16 (`trt_fp16: true`): **~2.0 ms/infer**, `max_xy_err <= 0.002` vs PyTorch.
-   - **NoMaD (`nomad_ulvn` & `nomad_original`, full vision + 10 diffusion steps × 8 samples):**
-     - TensorRT FP32: **~13.0 ms/infer**, `obs_cond` cosine similarity `1.000000`, mean 10-step rollout error `~0.001` (~0.1 mm after metric scaling).
-     - TensorRT FP16 (`trt_fp16: true`): **~11.6 ms/infer**, `obs_cond` cosine similarity `1.000000`, mean 10-step rollout error `~0.006` (~0.5 mm after metric scaling).
-   - Both FP16 and FP32 preserve trajectory accuracy with negligible drift; set `trt_fp16: false` in `ulvn_local_planner.yaml` if you want near-FP32 parity.
+3. **Verified TensorRT Precision & Latency (FP32 default vs. FP16):**
+   - **`trt_fp16: false` (TensorRT FP32) is the default for `ulvn_local_planner`** because it runs far above the 4 Hz control rate while maintaining near-exact PyTorch parity across **all** GPU generations (Turing `sm_75`, Ampere `sm_80`, Ada, Blackwell):
+     - **ViNT (`vint_ulvn` & `vint_original`):** ~4.3 ms/infer (A100) / ~8 ms (Turing), `max_xy_err <= 1e-4` vs PyTorch.
+     - **NoMaD (`nomad_ulvn` & `nomad_original`, full vision + 10 diffusion steps × 8 samples):** ~13.0 ms/infer (A100) / ~15.8 ms/infer (Turing, **~63 Hz**), `obs_cond` cosine similarity `1.000000`, mean 10-step rollout error `<= 0.001` (`0.000001` on Turing FP32).
+   - **Pre-Ampere (Turing `sm_75`) FP16 caveat for NoMaD:** On pre-Ampere GPUs, `trt_fp16: true` can degrade NoMaD's EfficientNet-GroupNorm vision encoder (`cond_cos ~0.97`, `cond_err ~4.0`) because early GroupNorm layers reduce `x^2` over 36,864 elements in FP16 and saturate `65504`. On Ampere+ (`sm_80+`), FP16 stays accurate (`cond_cos >= 0.999999`, ~11.6 ms NoMaD / ~2.0 ms ViNT) and can be opted into with `trt_fp16:=true` or `ULVN_TRT_FP16=true` (and tested during export via `--verify-fp16`).
 4. **Preventing Silent CPU Fallback:**
    - Pass `ULVN_INFERENCE_BACKEND=tensorrt` (or `inference_backend:=tensorrt`) in production so the node fails fast if `TensorrtExecutionProvider` cannot initialize (e.g. missing GPU passthrough or CUDA/TensorRT shared libraries). `auto` falls back `TensorRT → CUDA → CPU` and logs the active provider at startup.
 
@@ -438,7 +435,7 @@ Goals can also be set at startup via `ros2/src/ulvn_ros2/config/ulvn_planner.yam
 - `onnx_model_path` / `ULVN_ONNX_MODEL_PATH`: explicit ONNX path (otherwise auto-resolved from `models_dir/<vpr_arch>_<W>x<H>.onnx`)
 - `inference_backend` / `ULVN_INFERENCE_BACKEND`: `auto` | `tensorrt` | `cuda` | `cpu` (`tensorrt` fails fast if TensorRT EP is unavailable — no silent CPU fallback)
 - `image_topic` / `ULVN_IMAGE_TOPIC`: live camera topic (default `/camera/image_raw`)
-- `trt_fp16`: `true` | `false`
+- `trt_fp16`: `true` | `false` (set `false` for near-bit-exact MegaLoc FP32 descriptors)
 - `subgoal_publish_mode` / `ULVN_SUBGOAL_PUBLISH_MODE`: `name` (default) | `image` | `both`
 - `n_ahead`: number of hops ahead on the planned path (`2`)
 - `edge_cost`: `unweighted` | `inverse_weight`
@@ -476,7 +473,7 @@ Goals can also be set at startup via `ros2/src/ulvn_ros2/config/ulvn_planner.yam
 - `subgoal_input_mode` / `ULVN_SUBGOAL_INPUT_MODE`: `topograph` (default) | `topic`
 - `inference_backend` / `ULVN_INFERENCE_BACKEND`: `auto` | `tensorrt` | `cuda` | `cpu`
 - `image_topic` / `ULVN_IMAGE_TOPIC`: live camera topic (default `/camera/image_raw`)
-- `trt_fp16`: `true` | `false`
+- `trt_fp16` / `ULVN_TRT_FP16`: `false` (default, exact FP32 across Turing/Ampere+) | `true` (optional FP16 on Ampere+)
 - `num_samples` / `ULVN_LOCAL_PLANNER_NUM_SAMPLES`: diffusion trajectory batch size for NoMaD (default `8`)
 - `scheduler_type`: `""` (use model manifest default `ddpm`) | `ddpm` | `ddim`
 - `max_v` / `ULVN_MAX_V` (`0.3` m/s), `max_w` / `ULVN_MAX_W` (`0.4` rad/s), `frame_rate` (`4.0`), `rate_hz` (`4.0`), `waypoint_idx` (`3`), `stop_on_goal_reached` (`true`)

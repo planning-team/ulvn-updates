@@ -44,6 +44,11 @@ def generate_launch_description():
                 description="Inference backend (auto|tensorrt|cuda|cpu).",
             ),
             DeclareLaunchArgument(
+                "trt_fp16",
+                default_value=os.environ.get("ULVN_TRT_FP16", "false"),
+                description="Enable TensorRT FP16 precision (default false for exact FP32 across Turing/Ampere+).",
+            ),
+            DeclareLaunchArgument(
                 "subgoal_input_mode",
                 default_value=os.environ.get("ULVN_SUBGOAL_INPUT_MODE", "topograph"),
                 description="Subgoal image source (topograph | topic). Default: topograph.",
@@ -86,6 +91,9 @@ def generate_launch_description():
                         "models_dir": LaunchConfiguration("models_dir"),
                         "trt_cache_dir": LaunchConfiguration("trt_cache_dir"),
                         "inference_backend": LaunchConfiguration("inference_backend"),
+                        "trt_fp16": ParameterValue(
+                            LaunchConfiguration("trt_fp16"), value_type=bool
+                        ),
                         "subgoal_input_mode": LaunchConfiguration("subgoal_input_mode"),
                         "topograph_path": LaunchConfiguration("topograph_path"),
                         "image_topic": LaunchConfiguration("image_topic"),
