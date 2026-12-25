@@ -1,5 +1,7 @@
 # BPL & BASS: Visual Navigation Runtime
 
+> **ROS 2 Users:** This folder contains the original ROS 1 (`rospy`) research scripts. For the native ROS 2 (`rclpy`) global planner, ONNX/TensorRT ViNT & NoMaD local planner, and PD velocity controller (`ros2/src/ulvn_ros2`), see [`../docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md).
+
 This directory contains the online navigation side of the project:
 
 - `bass.py`: belief propagation localization (BPL), belief-aware subgoal search
@@ -86,13 +88,13 @@ the selected model architecture. The included `MODEL_REGISTRY` exposes `nomad`
 and `vint`; `config/models.example.yaml` provides public keys `nomad_ulvn`,
 `vint_ulvn`, plus short aliases `nomad` and `vint`.
 
-The included per-checkpoint configs define the ULVN local-planner models:
+The included per-checkpoint configs define both ULVN and original local-planner models:
 
-- `../config/model_configs/nomad_ulvn.yaml` for the NoMaD ULVN checkpoint.
-- `../config/model_configs/vint_ulvn.yaml` for the ViNT ULVN checkpoint.
+- `../config/model_configs/nomad_ulvn.yaml` and `../config/model_configs/vint_ulvn.yaml` for the ULVN checkpoints.
+- `../config/model_configs/nomad_original.yaml` and `../config/model_configs/vint_original.yaml` for the original `visualnav-transformer` checkpoints.
 
-Checkpoint files are intentionally not tracked in Git. Place released weights
-under `../checkpoints/local_planner/` or edit `ckpt_path` in `models.yaml`.
+Checkpoint files are intentionally not tracked in Git. Place weights under
+`../checkpoints/ulvn/` and `../checkpoints/original/` or edit `ckpt_path` in `models.yaml`.
 
 ## Run the global planner
 
@@ -209,7 +211,7 @@ For a command-line version of the same flow, run
 ## Operational requirements
 
 - Source ROS before launching the online stack.
-- Place ViNT/NoMaD checkpoints under `../checkpoints/local_planner/` or update
+- Place ViNT/NoMaD checkpoints under `../checkpoints/ulvn/` (or `../checkpoints/original/`) or update
   `../config/models.yaml`.
 - Quote the `BPL & BASS` path in shell commands because the directory name
   contains spaces.

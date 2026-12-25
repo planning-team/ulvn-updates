@@ -1,5 +1,7 @@
 # Reproduction Guide
 
+> **Note:** This document covers the paper's legacy IsaacSim + ROS 1 reproduction workflow. For real-robot or containerized ROS 2 deployment (`ulvn_planner`, `ulvn_local_planner`, `ulvn_pd_controller`, `.topograph`, ONNX/TensorRT), see [`docs/DEPLOYMENT.md`](DEPLOYMENT.md).
+
 This guide documents the full repository-relative reproducibility path for
 ULVN. Source code lives in Git; datasets, scene assets, and learned checkpoints
 are distributed as external release assets.
@@ -41,9 +43,12 @@ assets/
     home_scenes/
     commercial_scenes/
 checkpoints/
-  local_planner/
+  ulvn/
     nomad_ulvn.pth
     vint_ulvn.pth
+  original/
+    nomad.pth
+    vint.pth
 ```
 
 Keep the large directories out of Git. Publish them as release assets, Zenodo,
@@ -380,7 +385,7 @@ ULVN_CONDA_ENV=ulvn_nav bash launch_ulvn.sh \
      --goal-idx <goal>
    ```
 4. Prepare `config/models.yaml`, `config/robot.yaml`, and local planner
-   checkpoints under `checkpoints/local_planner/`.
+   checkpoints under `checkpoints/ulvn/` (and optionally `checkpoints/original/`).
 5. Start ROS:
    ```bash
    roscore

@@ -24,6 +24,7 @@ if str(ROS2_PKG_ROOT) not in sys.path:
 
 from ulvn_ros2.image_utils import make_thumbnail_pil, pil_to_ros_image, ros_image_to_pil  # noqa: E402
 from ulvn_ros2.local_planner_node import UlvnLocalPlannerNode  # noqa: E402
+from ulvn_ros2.pd_controller_node import UlvnPDControllerNode  # noqa: E402
 from ulvn_ros2.planner_node import UlvnPlannerNode  # noqa: E402
 
 
@@ -164,9 +165,15 @@ def test_planner_node_goals_and_lazy_thumbnails(tmp_path: Path, monkeypatch) -> 
         planner._on_goal_name(String(data="000001.jpg"))
         assert planner.goal_idx == 1
 
-        # 3. Set goal by external image (blue -> node 2)
+        # 3. External goal image (blue -> node 2)
         planner._on_goal_image(pil_to_ros_image(Image.new("RGB", (320, 240), (0, 0, 255)), stamp))
         assert planner.goal_idx == 2
+
+        # 4. Disconnected graph edge case ("No path found" warning must not crash RcutilsLogger)
+        planner.bass.W[:] = 0
+        planner.bass.state.path = []
+        planner._on_image(pil_to_ros_image(Image.new("RGB", (320, 240), (255, 0, 0)), stamp))
+        planner._on_timer()
 
         sub_node.destroy_node()
         planner.destroy_node()
@@ -409,5 +416,166 @@ def test_local_planner_node_real_tensorrt_in_pixi(model_name: str, subgoal_mode:
 
         sub_node.destroy_node()
         local_node.destroy_node()
+    finally:
+        rclpy.shutdown()
+
+
+def test_pd_controller_node_velocity_goal_stop_and_watchdog(monkeypatch) -> None:
+    import time
+    from geometry_msgs.msg import Twist
+    from std_msgs.msg import Bool, Float32MultiArray
+
+    monkeypatch.setenv("ULVN_CMD_VEL_TOPIC", "/cmd_vel_test")
+    monkeypatch.setenv("ULVN_MAX_V", "0.3")
+    monkeypatch.setenv("ULVN_MAX_W", "0.4")
+
+    rclpy.init()
+    try:
+        pd_node = UlvnPDControllerNode()
+        pd_node.waypoint_timeout_sec = 0.15
+
+        twists: list[tuple[float, float]] = []
+        sub_node = rclpy.create_node("test_pd_sub")
+        sub_node.create_subscription(
+            Twist,
+            "/cmd_vel_test",
+            lambda m: twists.append((float(m.linear.x), float(m.angular.z))),
+            10,
+        )
+
+        for _ in range(5):
+            rclpy.spin_once(pd_node, timeout_sec=0.02)
+            rclpy.spin_once(sub_node, timeout_sec=0.02)
+
+        # 1. Straight forward waypoint dx=0.05 -> v = 0.05 / 0.25 = 0.20 m/s, w = 0.0
+        twists.clear()
+        pd_node._on_waypoint(Float32MultiArray(data=[0.05, 0.0]))
+        pd_node._on_timer()
+        for _ in range(20):
+            rclpy.spin_once(sub_node, timeout_sec=0.03)
+            if twists:
+                break
+        assert twists[-1][0] == pytest.approx(0.20)
+        assert twists[-1][1] == pytest.approx(0.0)
+
+        # 2. Immediate zero Twist upon goal reached
+        prev = len(twists)
+        pd_node._on_reached_goal(Bool(data=True))
+        for _ in range(20):
+            rclpy.spin_once(sub_node, timeout_sec=0.03)
+            if len(twists) > prev:
+                break
+        assert twists[-1] == (0.0, 0.0)
+
+        # 3. Clearing goal_reached (new goal) resumes tracking without restarting node
+        pd_node._on_reached_goal(Bool(data=False))
+        pd_node._on_waypoint(Float32MultiArray(data=[0.05, 0.0]))
+        prev = len(twists)
+        pd_node._on_timer()
+        for _ in range(20):
+            rclpy.spin_once(sub_node, timeout_sec=0.03)
+            if len(twists) > prev and twists[-1][0] > 0.0:
+                break
+        assert twists[-1][0] == pytest.approx(0.20)
+
+        # 4. Watchdog timeout (>0.15s without new waypoint) commands zero Twist
+        time.sleep(0.20)
+        prev = len(twists)
+        pd_node._on_timer()
+        for _ in range(20):
+            rclpy.spin_once(sub_node, timeout_sec=0.03)
+            if len(twists) > prev and twists[-1] == (0.0, 0.0):
+                break
+        assert twists[-1] == (0.0, 0.0)
+
+        # 5. Non-finite NaN waypoint is safely rejected and commands zero Twist
+        pd_node._on_waypoint(Float32MultiArray(data=[0.05, 0.0]))
+        pd_node._on_timer()
+        prev = len(twists)
+        pd_node._on_waypoint(Float32MultiArray(data=[float("nan"), 0.0]))
+        for _ in range(20):
+            rclpy.spin_once(sub_node, timeout_sec=0.03)
+            if len(twists) > prev and twists[-1] == (0.0, 0.0):
+                break
+        assert twists[-1] == (0.0, 0.0)
+
+        sub_node.destroy_node()
+        pd_node.destroy_node()
+    finally:
+        rclpy.shutdown()
+
+
+def test_end_to_end_three_node_navigation_pipeline(tmp_path: Path, monkeypatch) -> None:
+    """Closed-loop ROS 2 test: UlvnPlannerNode -> UlvnLocalPlannerNode -> UlvnPDControllerNode -> /cmd_vel."""
+    from geometry_msgs.msg import Twist
+
+    topo_path = _build_synthetic_topograph(tmp_path)
+    monkeypatch.setenv("ULVN_TOPOGRAPH_PATH", str(topo_path))
+    monkeypatch.setenv("ULVN_ONNX_MODEL_PATH", str(tmp_path / "dummy.onnx"))
+    monkeypatch.setenv("ULVN_SUBGOAL_PUBLISH_MODE", "name")
+    monkeypatch.setenv("ULVN_SUBGOAL_INPUT_MODE", "topograph")
+    monkeypatch.setenv("ULVN_CMD_VEL_TOPIC", "/cmd_vel")
+
+    stub_local = _StubLocalPlannerRuntime(model_type="nomad", context_size=3, len_traj_pred=8)
+
+    rclpy.init()
+    try:
+        with (
+            patch("ulvn_ros2.planner_node.OnnxVPRRuntime", _StubVPRRuntime),
+            patch("ulvn_ros2.local_planner_node.load_local_planner_runtime", return_value=stub_local),
+        ):
+            planner = UlvnPlannerNode()
+            local_planner = UlvnLocalPlannerNode()
+            pd_ctrl = UlvnPDControllerNode()
+
+        cmd_vels: list[tuple[float, float]] = []
+        sub_node = rclpy.create_node("test_e2e_cmd_sub")
+        sub_node.create_subscription(
+            Twist,
+            "/cmd_vel",
+            lambda m: cmd_vels.append((float(m.linear.x), float(m.angular.z))),
+            10,
+        )
+
+        def spin_all(rounds: int = 10) -> None:
+            for _ in range(rounds):
+                rclpy.spin_once(planner, timeout_sec=0.01)
+                rclpy.spin_once(local_planner, timeout_sec=0.01)
+                rclpy.spin_once(pd_ctrl, timeout_sec=0.01)
+                rclpy.spin_once(sub_node, timeout_sec=0.01)
+
+        spin_all(8)
+        planner._on_goal_id(Int32(data=3))
+        stamp = sub_node.get_clock().now().to_msg()
+
+        # Feed node 0 (red) -> planner publishes subgoal node 2 -> local planner buffers 4 frames -> waypoint -> Twist
+        planner._on_image(pil_to_ros_image(Image.new("RGB", (320, 240), (255, 0, 0)), stamp))
+        planner._on_timer()
+        spin_all(10)
+        assert local_planner._current_subgoal_node_id == 2
+
+        cmd_vels.clear()
+        for _ in range(4):
+            local_planner._on_image(pil_to_ros_image(Image.new("RGB", (320, 240), (255, 0, 0)), stamp))
+            local_planner._on_timer()
+            spin_all(6)
+
+        pd_ctrl._on_timer()
+        spin_all(10)
+        assert any(v > 0.0 for v, _ in cmd_vels), f"Expected positive forward cmd_vel, got {cmd_vels}"
+
+        # Feed goal frame (node 3, yellow) -> planner publishes /ulvn/reached_goal = True -> PD controller stops!
+        planner._on_image(pil_to_ros_image(Image.new("RGB", (320, 240), (255, 255, 0)), stamp))
+        planner._on_timer()
+        spin_all(10)
+        pd_ctrl._on_timer()
+        spin_all(10)
+        assert pd_ctrl.controller.goal_reached is True
+        assert cmd_vels[-1] == (0.0, 0.0)
+
+        sub_node.destroy_node()
+        pd_ctrl.destroy_node()
+        local_planner.destroy_node()
+        planner.destroy_node()
     finally:
         rclpy.shutdown()

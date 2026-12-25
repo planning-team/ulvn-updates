@@ -44,6 +44,11 @@ def generate_launch_description():
                 description="VPR inference backend (auto|tensorrt|cuda|cpu).",
             ),
             DeclareLaunchArgument(
+                "image_topic",
+                default_value=os.environ.get("ULVN_IMAGE_TOPIC", "/camera/image_raw"),
+                description="Input RGB/BGR camera topic.",
+            ),
+            DeclareLaunchArgument(
                 "subgoal_publish_mode",
                 default_value=os.environ.get("ULVN_SUBGOAL_PUBLISH_MODE", "name"),
                 description="Subgoal output mode (name|image|both).",
@@ -71,6 +76,7 @@ def generate_launch_description():
                         "models_dir": LaunchConfiguration("models_dir"),
                         "trt_cache_dir": LaunchConfiguration("trt_cache_dir"),
                         "inference_backend": LaunchConfiguration("inference_backend"),
+                        "image_topic": LaunchConfiguration("image_topic"),
                         "subgoal_publish_mode": LaunchConfiguration("subgoal_publish_mode"),
                         "goal_node_id": ParameterValue(
                             LaunchConfiguration("goal_node_id"), value_type=int

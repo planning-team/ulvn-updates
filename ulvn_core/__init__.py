@@ -31,6 +31,12 @@ from .local_planner_runtime import (
     OnnxViNTRuntime,
     load_local_planner_runtime,
 )
+from .pd_controller import (
+    PDController,
+    PDControllerConfig,
+    clip_angle,
+    compute_pd_velocity,
+)
 from .vpr_runtime import OnnxVPRRuntime, VPRRuntime
 
 __all__ = [
@@ -41,6 +47,8 @@ __all__ = [
     "OnnxNoMaDRuntime",
     "OnnxVPRRuntime",
     "OnnxViNTRuntime",
+    "PDController",
+    "PDControllerConfig",
     "PlaceRecognition",
     "PlanState",
     "TopographMetadata",
@@ -48,6 +56,8 @@ __all__ = [
     "TopographWriter",
     "TopomapData",
     "VPRRuntime",
+    "clip_angle",
+    "compute_pd_velocity",
     "load_local_planner_runtime",
     "load_topomap",
     "load_topomap_from_topograph",

@@ -80,7 +80,7 @@ class NumpyDiffusionScheduler:
         self.set_timesteps(steps)
 
     def set_timesteps(self, num_inference_steps: int) -> None:
-        self.num_inference_steps = min(int(num_inference_steps), self.num_train_timesteps)
+        self.num_inference_steps = max(1, min(int(num_inference_steps), self.num_train_timesteps))
         step_ratio = self.num_train_timesteps // self.num_inference_steps
         timesteps = (np.arange(0, self.num_inference_steps) * step_ratio).round()[::-1].copy()
         self.timesteps = timesteps.astype(np.int64)
@@ -248,6 +248,10 @@ def _resolve_manifest(path_or_name: Union[str, Path], models_dir: Optional[Union
         candidates.append(raw)
     elif str(raw).endswith(".onnx"):
         candidates.append(Path(f"{raw}.json"))
+        raw_s = str(raw)
+        for suffix in ("_vision.onnx", "_noise_pred.onnx"):
+            if raw_s.endswith(suffix):
+                candidates.append(Path(f"{raw_s[:-len(suffix)]}.onnx.json"))
     else:
         candidates.append(Path(f"{raw}.onnx.json"))
         if models_dir is not None:

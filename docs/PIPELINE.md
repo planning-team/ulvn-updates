@@ -1,5 +1,7 @@
 # ULVN Pipeline
 
+> **ROS 2 & ONNX/TensorRT Deployment:** For the modernized `.topograph` single-file map format, PyTorch-free ONNX/TensorRT VPR & ViNT/NoMaD runtimes, and native ROS 2 nodes (`ulvn_planner`, `ulvn_local_planner`, `ulvn_pd_controller`), see [`docs/DEPLOYMENT.md`](DEPLOYMENT.md). Sections below document the legacy file-based and ROS 1 research scripts.
+
 This document describes the public, repository-relative pipeline for building a
 visual topological map, validating it, running BPL/BASS offline, and connecting
 the same artifacts to ROS/IsaacSim for online navigation.

@@ -1,0 +1,15 @@
+ulvn_pd_controller_node:
+  ros__parameters:
+    waypoint_topic: "/ulvn/waypoint"
+    reached_goal_topic: "/ulvn/reached_goal"
+    cmd_vel_topic: "/cmd_vel"
+    rate_hz: 20.0
+    max_v: 0.3
+    max_w: 0.4
+    frame_rate: 4.0
+    waypoint_timeout_sec: 1.0
+    preserve_curvature: true
+    stop_on_goal_reached: true
+    publish_zero_when_idle: true
+    reverse_mode: false
+    eps: 1.0e-8

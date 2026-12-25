@@ -54,9 +54,24 @@ def generate_launch_description():
                 description="Path to .topograph file (required when subgoal_input_mode=topograph).",
             ),
             DeclareLaunchArgument(
+                "image_topic",
+                default_value=os.environ.get("ULVN_IMAGE_TOPIC", "/camera/image_raw"),
+                description="Input RGB/BGR camera topic.",
+            ),
+            DeclareLaunchArgument(
                 "num_samples",
                 default_value=os.environ.get("ULVN_LOCAL_PLANNER_NUM_SAMPLES", "8"),
                 description="Number of diffusion trajectory samples (NoMaD).",
+            ),
+            DeclareLaunchArgument(
+                "max_v",
+                default_value=os.environ.get("ULVN_MAX_V", "0.3"),
+                description="Maximum linear speed (m/s) used for metric waypoint scaling.",
+            ),
+            DeclareLaunchArgument(
+                "max_w",
+                default_value=os.environ.get("ULVN_MAX_W", "0.4"),
+                description="Maximum angular speed (rad/s).",
             ),
             Node(
                 package="ulvn_ros2",
@@ -73,8 +88,15 @@ def generate_launch_description():
                         "inference_backend": LaunchConfiguration("inference_backend"),
                         "subgoal_input_mode": LaunchConfiguration("subgoal_input_mode"),
                         "topograph_path": LaunchConfiguration("topograph_path"),
+                        "image_topic": LaunchConfiguration("image_topic"),
                         "num_samples": ParameterValue(
                             LaunchConfiguration("num_samples"), value_type=int
+                        ),
+                        "max_v": ParameterValue(
+                            LaunchConfiguration("max_v"), value_type=float
+                        ),
+                        "max_w": ParameterValue(
+                            LaunchConfiguration("max_w"), value_type=float
                         ),
                     },
                 ],

@@ -95,7 +95,10 @@ class UlvnLocalPlannerNode(Node):
         self.declare_parameter("topograph_path", os.environ.get("ULVN_TOPOGRAPH_PATH", ""))
 
         # Topics & QoS
-        self.declare_parameter("image_topic", "/camera/image_raw")
+        self.declare_parameter(
+            "image_topic",
+            os.environ.get("ULVN_IMAGE_TOPIC", "/camera/image_raw"),
+        )
         self.declare_parameter("image_qos_reliability", "best_effort")
         self.declare_parameter("subgoal_name_topic", "/ulvn/subgoal_name")
         self.declare_parameter("subgoal_node_id_topic", "/ulvn/subgoal_node_id")
@@ -110,8 +113,8 @@ class UlvnLocalPlannerNode(Node):
 
         # Robot & control parameters
         self.declare_parameter("rate_hz", 4.0)
-        self.declare_parameter("max_v", 0.3)
-        self.declare_parameter("max_w", 0.4)
+        self.declare_parameter("max_v", float(os.environ.get("ULVN_MAX_V", "0.3")))
+        self.declare_parameter("max_w", float(os.environ.get("ULVN_MAX_W", "0.4")))
         self.declare_parameter("frame_rate", 4.0)
         self.declare_parameter("waypoint_idx", 3)
         self.declare_parameter("stop_on_goal_reached", True)

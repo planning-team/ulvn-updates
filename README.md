@@ -36,7 +36,7 @@ then performs vision-only localization, planning, and dynamic replanning without
 odometry, depth, LiDAR, or temporal capture priors.
 
 > **Modernized Deployment Stack (`uv`, `pixi`, `.topograph`, Web UI, ONNX/TensorRT, ROS 2, Rootless Docker):**
-> See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for the updated infrastructure, single-file `.topograph` maps, mapping Web UI, ONNX/TensorRT VPR runtime, and ROS 2 launch instructions.
+> See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for the updated infrastructure, single-file `.topograph` maps, mapping Web UI, PyTorch-free ONNX/TensorRT VPR + ViNT/NoMaD local-planner runtimes, ROS 2 PD velocity controller (`ulvn_pd_controller`), and ROS 2 / Docker launch instructions.
 
 ---
 
@@ -137,16 +137,15 @@ conda activate ulvn_nav
 ROS packages such as `rospy`, `sensor_msgs`, `std_msgs`, and
 `visualization_msgs` must be installed through your ROS distribution. ViNT and
 NoMaD checkpoints are distributed outside Git; place the released files under
-`checkpoints/local_planner/` or update `config/models.yaml`.
+`checkpoints/ulvn/` and/or `checkpoints/original/` or update `config/models.yaml`.
 
-The example local-planner configs define the ULVN NoMaD and ViNT model entries:
+The example local-planner configs define both the ULVN-retrained and original ViNT/NoMaD model entries:
 
-- `config/model_configs/nomad_ulvn.yaml` for the ULVN NoMaD checkpoint.
-- `config/model_configs/vint_ulvn.yaml` for the ULVN ViNT checkpoint.
+- `config/model_configs/nomad_ulvn.yaml` and `config/model_configs/vint_ulvn.yaml` for the ULVN checkpoints.
+- `config/model_configs/nomad_original.yaml` and `config/model_configs/vint_original.yaml` for the upstream `visualnav-transformer` checkpoints (aliased as `nomad` and `vint`).
 
-Copy `config/models.example.yaml` to `config/models.yaml`, then point
-`ckpt_path` to the released checkpoint files under
-`checkpoints/local_planner/`.
+Copy `config/models.example.yaml` to `config/models.yaml`, then verify
+`ckpt_path` points to your checkpoint files under `checkpoints/`.
 
 ## Model checkpoints
 

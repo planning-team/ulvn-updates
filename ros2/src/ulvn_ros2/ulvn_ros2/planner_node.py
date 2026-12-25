@@ -54,7 +54,10 @@ class UlvnPlannerNode(Node):
         self.declare_parameter("trt_fp16", True)
         self.declare_parameter("device_id", 0)
 
-        self.declare_parameter("image_topic", "/camera/image_raw")
+        self.declare_parameter(
+            "image_topic",
+            os.environ.get("ULVN_IMAGE_TOPIC", "/camera/image_raw"),
+        )
         self.declare_parameter("image_qos_reliability", "best_effort")
         self.declare_parameter("rate_hz", 10.0)
         self.declare_parameter("n_ahead", 2)
@@ -308,7 +311,7 @@ class UlvnPlannerNode(Node):
         subgoal_idx = nav.get("subgoal_idx")
         path = nav.get("path") or []
         if subgoal_idx is None:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f"No path found from node {current_idx} to goal {self.goal_idx}"
             )
             return

@@ -12,6 +12,7 @@ This guide documents the modernized deployment infrastructure added on top of th
 | **Online VPR inference** | PyTorch `torch.hub` at runtime inside ROS | PyTorch-free **`OnnxVPRRuntime`** (`ulvn_core/vpr_runtime.py`) running exported ONNX models via **ONNX Runtime + TensorRT** (with persistent `.engine` caching) |
 | **ROS 2 online planner** | ROS 1 `BPL & BASS/bass.py` | Native **ROS 2 `ament_python`** package (`ros2/src/ulvn_ros2/`) using `ulvn_core/navigation.py` (BPL & BASS), pure-NumPy image conversion (no `cv_bridge`), 3 goal modes (ID / name / external image), configurable subgoal publishing, and strictly lazy debug thumbnails |
 | **ROS 2 local planner (ViNT / NoMaD)** | ROS 1 `BPL & BASS/local_planner.py` (PyTorch + `diffusers` + disk path `/goal_path`) | PyTorch/diffusers-free **`OnnxViNTRuntime` / `OnnxNoMaDRuntime`** (`ulvn_core/local_planner_runtime.py`, pure-NumPy DDPM/DDIM + ONNX Runtime TensorRT) and ROS 2 **`ulvn_local_planner`** node reading subgoal images from `.topograph` (default) or `/ulvn/subgoal_image` |
+| **ROS 2 PD velocity controller** | Missing in legacy release | Pure-NumPy **`PDController`** (`ulvn_core/pd_controller.py`) and ROS 2 **`ulvn_pd_controller`** node (`ulvn_ros2/pd_controller_node.py`) converting `/ulvn/waypoint` into `/cmd_vel` `geometry_msgs/Twist` with curvature-preserving clamping, `/ulvn/reached_goal` zero-stop, and watchdog timeout |
 | **Containerization** | None | Rootless (`USER ${UID}:${GID}`) NVIDIA GPU Dockerfiles and Compose stacks for both Mapping (`docker-compose.mapping.yml`) and ROS 2 (`docker-compose.yml`) |
 
 ---
@@ -22,8 +23,8 @@ This guide documents the modernized deployment infrastructure added on top of th
 ulvn-updates/
 ├── pyproject.toml                   # uv project (Python 3.12, CUDA PyTorch, extras: mapping/web/export/dev)
 ├── uv.lock                          # Locked non-ROS dependencies
-├── .env.example                     # Default environment variables for Docker Compose
-├── docker-compose.yml               # Rootless ROS 2 planner + test replay stack
+├── .env.example                     # Default environment variables for Docker Compose & ROS 2
+├── docker-compose.yml               # Rootless ROS 2 global planner + local planner + PD controller + replay stack
 ├── docker-compose.mapping.yml       # Rootless Mapping Web UI + CLI stack
 ├── docker/
 │   ├── Dockerfile.mapping           # Rootless CUDA + uv + ffmpeg image
@@ -32,6 +33,7 @@ ulvn-updates/
 │   ├── topograph.py                 # SQLite3 .topograph writer/reader/validator
 │   ├── vpr_runtime.py               # Pure NumPy + Pillow + ONNX Runtime (TensorRT/CUDA/CPU)
 │   ├── local_planner_runtime.py     # Pure NumPy + Pillow + ONNX Runtime ViNT/NoMaD (+ NumPy DDPM/DDIM)
+│   ├── pd_controller.py             # Pure NumPy/math waypoint-to-Twist PD controller + watchdog
 │   ├── io.py                        # Supports both .topograph and legacy 3-file topomaps
 │   └── navigation.py                # Single-source-of-truth ROS-free BPL & BASS
 ├── ulvn_mapping/
@@ -50,7 +52,7 @@ ulvn-updates/
     ├── pixi.toml                    # Multi-distro RoboStack workspace (lyrical default, kilted, jazzy)
     ├── pixi.lock                    # Locked ROS 2 workspace
     ├── scripts/setup_trt_env.sh     # Pixi activation hook for CUDA/TensorRT shared libraries
-    └── src/ulvn_ros2/               # ROS 2 ament_python package (ulvn_planner, ulvn_local_planner, ulvn_replay)
+    └── src/ulvn_ros2/               # ROS 2 ament_python package (ulvn_planner, ulvn_local_planner, ulvn_pd_controller, ulvn_replay)
 ```
 
 ---
@@ -332,7 +334,7 @@ ULVN_INFERENCE_BACKEND=tensorrt \
 pixi run run-local-planner
 ```
 
-Or launch the **full global + local navigation stack** together:
+Or launch the **full global + local + PD controller navigation stack** together (publishing `/cmd_vel`):
 
 ```bash
 cd ros2
@@ -340,7 +342,20 @@ ULVN_TOPOGRAPH_PATH=$(realpath ../outputs/my_scene.topograph) \
 ULVN_MODELS_DIR=$(realpath ../models) \
 ULVN_TRT_CACHE_DIR=$(realpath ../cache/trt) \
 ULVN_LOCAL_PLANNER_MODEL=nomad_ulvn \
+ULVN_IMAGE_TOPIC=/camera/image_raw \
+ULVN_CMD_VEL_TOPIC=/cmd_vel \
+ULVN_MAX_V=0.3 \
+ULVN_MAX_W=0.4 \
 pixi run run-navigation
+```
+
+> **Synchronized speed tuning (`ULVN_MAX_V` & `ULVN_MAX_W`):** Setting `ULVN_MAX_V` / `ULVN_MAX_W` (or `max_v:=... max_w:=...` on `ulvn_navigation.launch.py`) updates **both** `ulvn_local_planner` (metric waypoint scaling `max_v / frame_rate`) and `ulvn_pd_controller` (velocity & curvature clamping) together so they never drift out of sync. Pass `enable_pd_controller:=false` to `ulvn_navigation.launch.py` if you only want `/ulvn/waypoint` without `/cmd_vel`.
+
+You can also run the **PD velocity controller** standalone:
+
+```bash
+cd ros2
+ULVN_CMD_VEL_TOPIC=/cmd_vel ULVN_MAX_V=0.3 ULVN_MAX_W=0.4 pixi run run-pd-controller
 ```
 
 To pass subgoal images directly over ROS 2 topics instead of loading from `.topograph`:
@@ -355,6 +370,8 @@ pixi run bash -c 'source install/setup.bash && ros2 launch ulvn_ros2 ulvn_naviga
 ```
 
 ### Option B: Rootless Docker Compose (`docker-compose.yml`)
+
+`docker-compose.yml` starts the three online ROS 2 services (`ulvn-planner`, `ulvn-local-planner`, and CPU-only `ulvn-pd-controller`) sharing host DDS networking and environment variables from `.env` (`ULVN_IMAGE_TOPIC`, `ULVN_LOCAL_PLANNER_MODEL`, `ULVN_CMD_VEL_TOPIC`, `ULVN_MAX_V`, `ULVN_MAX_W`):
 
 ```bash
 cp .env.example .env
@@ -420,6 +437,7 @@ Goals can also be set at startup via `ros2/src/ulvn_ros2/config/ulvn_planner.yam
 - `topograph_path` / `ULVN_TOPOGRAPH_PATH`: path to `.topograph` file (required)
 - `onnx_model_path` / `ULVN_ONNX_MODEL_PATH`: explicit ONNX path (otherwise auto-resolved from `models_dir/<vpr_arch>_<W>x<H>.onnx`)
 - `inference_backend` / `ULVN_INFERENCE_BACKEND`: `auto` | `tensorrt` | `cuda` | `cpu` (`tensorrt` fails fast if TensorRT EP is unavailable — no silent CPU fallback)
+- `image_topic` / `ULVN_IMAGE_TOPIC`: live camera topic (default `/camera/image_raw`)
 - `trt_fp16`: `true` | `false`
 - `subgoal_publish_mode` / `ULVN_SUBGOAL_PUBLISH_MODE`: `name` (default) | `image` | `both`
 - `n_ahead`: number of hops ahead on the planned path (`2`)
@@ -457,19 +475,50 @@ Goals can also be set at startup via `ros2/src/ulvn_ros2/config/ulvn_planner.yam
 - `onnx_model_path` / `ULVN_LOCAL_PLANNER_ONNX_PATH`: optional explicit `.onnx` or `.onnx.json` manifest path
 - `subgoal_input_mode` / `ULVN_SUBGOAL_INPUT_MODE`: `topograph` (default) | `topic`
 - `inference_backend` / `ULVN_INFERENCE_BACKEND`: `auto` | `tensorrt` | `cuda` | `cpu`
+- `image_topic` / `ULVN_IMAGE_TOPIC`: live camera topic (default `/camera/image_raw`)
 - `trt_fp16`: `true` | `false`
-- `num_samples`: diffusion trajectory batch size for NoMaD (default `8`)
+- `num_samples` / `ULVN_LOCAL_PLANNER_NUM_SAMPLES`: diffusion trajectory batch size for NoMaD (default `8`)
 - `scheduler_type`: `""` (use model manifest default `ddpm`) | `ddpm` | `ddim`
-- `max_v` (`0.3`), `max_w` (`0.4`), `frame_rate` (`4.0`), `rate_hz` (`4.0`), `waypoint_idx` (`3`), `stop_on_goal_reached` (`true`)
+- `max_v` / `ULVN_MAX_V` (`0.3` m/s), `max_w` / `ULVN_MAX_W` (`0.4` rad/s), `frame_rate` (`4.0`), `rate_hz` (`4.0`), `waypoint_idx` (`3`), `stop_on_goal_reached` (`true`)
 
 ---
 
-## 7. Running the Test Suite
+## 7. Working with the ROS 2 PD Velocity Controller (`ulvn_pd_controller`)
+
+`ulvn_pd_controller` (`ulvn_pd_controller_node`) converts 2D `[dx, dy]` (or 4D `[dx, dy, cos(dyaw), sin(dyaw)]`) metric ego-frame waypoints from `/ulvn/waypoint` into `geometry_msgs/msg/Twist` velocity commands (`linear.x`, `angular.z`).
+
+### Control Law & Safety Features
+
+- **ViNT / NoMaD PD Tracking (`dt = 1 / frame_rate`):**
+  - Forward & steering: $v = \text{clip}(dx / dt,\, 0,\, v_{\max})$, $\omega = \operatorname{atan2}(dy, dx) / dt$.
+  - Pure lateral (`|dx| < eps`): $v = 0$, $\omega = \operatorname{sign}(dy)\cdot \pi / (2\,dt)$.
+  - 4D heading alignment at zero translation (`|dx| < eps` and `|dy| < eps`): $v = 0$, $\omega = \operatorname{clip\_angle}(\operatorname{atan2}(h_y, h_x)) / dt$.
+- **Curvature-Preserving Saturation (`preserve_curvature: true`, default):** When $|\omega| > \omega_{\max}$, scales $v \leftarrow v \cdot (\omega_{\max} / |\omega|)$ alongside $\omega \leftarrow \pm \omega_{\max}$ so the turning radius $R = v / \omega$ is preserved on sharp corners instead of understeering wide. Set `preserve_curvature: false` for independent clamping.
+- **Immediate Goal Stop & Resumability:** Subscribes to `/ulvn/reached_goal` and immediately publishes a zero `Twist` on arrival without shutting down the node, so publishing a new `/ulvn/set_goal_id` resumes navigation seamlessly.
+- **Watchdog Timeout (`waypoint_timeout_sec: 1.0`):** Commands zero `Twist` if waypoints stop arriving or contain non-finite values, and publishes one final zero `Twist` on node shutdown.
+
+### Topics & Key Parameters (`ros2/src/ulvn_ros2/config/ulvn_pd_controller.yaml`)
+
+| Direction | Topic | Type | Description |
+| :--- | :--- | :--- | :--- |
+| **Sub** | `/ulvn/waypoint` | `std_msgs/msg/Float32MultiArray` | 2D `[dx, dy]` or 4D `[dx, dy, hx, hy]` metric waypoint in `base_link` |
+| **Sub** | `/ulvn/reached_goal` | `std_msgs/msg/Bool` | Immediate zero-velocity stop when `true` (`stop_on_goal_reached=true`) |
+| **Pub** | `/cmd_vel` | `geometry_msgs/msg/Twist` | Differential-drive command (`linear.x` m/s, `angular.z` rad/s) |
+
+- `cmd_vel_topic` / `ULVN_CMD_VEL_TOPIC`: output `Twist` topic (default `/cmd_vel`; e.g. `/cmd_vel_mux/input/navi` for `twist_mux`)
+- `waypoint_topic` / `ULVN_WAYPOINT_TOPIC`: input waypoint topic (default `/ulvn/waypoint`)
+- `max_v` / `ULVN_MAX_V` (`0.3` m/s), `max_w` / `ULVN_MAX_W` (`0.4` rad/s), `frame_rate` (`4.0` Hz — keep matched with `ulvn_local_planner`)
+- `rate_hz` (`20.0` Hz), `waypoint_timeout_sec` (`1.0` s), `preserve_curvature` (`true`), `publish_zero_when_idle` (`true`), `reverse_mode` (`false`)
+- Combined launch overrides (`ulvn_navigation.launch.py`): `enable_pd_controller` (`true`), `planner_params_file`, `local_planner_params_file`, `pd_params_file`
+
+---
+
+## 8. Running the Test Suite
 
 ```bash
-# Core .topograph, ingestion, Web UI job manager, VPR & local planner ONNX/TensorRT export tests
-uv run pytest tests/test_topograph.py tests/test_ingest.py tests/test_web_jobs.py tests/test_onnx_export.py tests/test_local_planner_export.py -v
+# Core .topograph, ingestion, Web UI job manager, PD controller, VPR & local planner ONNX/TensorRT export tests
+uv run pytest tests/test_topograph.py tests/test_ingest.py tests/test_web_jobs.py tests/test_pd_controller.py tests/test_onnx_export.py tests/test_local_planner_export.py -v
 
-# ROS 2 image utilities, global planner, and local planner node tests
+# ROS 2 image utilities, global planner, local planner, and PD controller node tests
 cd ros2 && pixi run pytest ../tests/test_ros2_node.py -v
 ```
