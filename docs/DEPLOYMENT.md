@@ -11,6 +11,7 @@ This guide documents the modernized deployment infrastructure added on top of th
 | **Mapping inputs & UI** | CLI directory-only (`--index-type hnsw`, `--num-threads 10`) | Safe defaults (`--index-type flat`, `--num-threads 1`), multi-format ingestion (image folder, multi-image list, `.mp4` video, `.zip`/`.tar*` archives), and a **FastAPI Web UI** (`ulvn_web/`) with persistent SQLite jobs & reconnectable SSE logs |
 | **Online VPR inference** | PyTorch `torch.hub` at runtime inside ROS | PyTorch-free **`OnnxVPRRuntime`** (`ulvn_core/vpr_runtime.py`) running exported ONNX models via **ONNX Runtime + TensorRT** (with persistent `.engine` caching) |
 | **ROS 2 online planner** | ROS 1 `BPL & BASS/bass.py` | Native **ROS 2 `ament_python`** package (`ros2/src/ulvn_ros2/`) using `ulvn_core/navigation.py` (BPL & BASS), pure-NumPy image conversion (no `cv_bridge`), 3 goal modes (ID / name / external image), configurable subgoal publishing, and strictly lazy debug thumbnails |
+| **ROS 2 local planner (ViNT / NoMaD)** | ROS 1 `BPL & BASS/local_planner.py` (PyTorch + `diffusers` + disk path `/goal_path`) | PyTorch/diffusers-free **`OnnxViNTRuntime` / `OnnxNoMaDRuntime`** (`ulvn_core/local_planner_runtime.py`, pure-NumPy DDPM/DDIM + ONNX Runtime TensorRT) and ROS 2 **`ulvn_local_planner`** node reading subgoal images from `.topograph` (default) or `/ulvn/subgoal_image` |
 | **Containerization** | None | Rootless (`USER ${UID}:${GID}`) NVIDIA GPU Dockerfiles and Compose stacks for both Mapping (`docker-compose.mapping.yml`) and ROS 2 (`docker-compose.yml`) |
 
 ---
@@ -30,6 +31,7 @@ ulvn-updates/
 ├── ulvn_core/
 │   ├── topograph.py                 # SQLite3 .topograph writer/reader/validator
 │   ├── vpr_runtime.py               # Pure NumPy + Pillow + ONNX Runtime (TensorRT/CUDA/CPU)
+│   ├── local_planner_runtime.py     # Pure NumPy + Pillow + ONNX Runtime ViNT/NoMaD (+ NumPy DDPM/DDIM)
 │   ├── io.py                        # Supports both .topograph and legacy 3-file topomaps
 │   └── navigation.py                # Single-source-of-truth ROS-free BPL & BASS
 ├── ulvn_mapping/
@@ -42,12 +44,13 @@ ulvn-updates/
 ├── scripts/
 │   ├── run_mapping_pipeline.py      # Delegates to ulvn_mapping.pipeline
 │   ├── validate_topomap.py          # Validates .topograph or legacy loose files
-│   └── export_vpr_onnx.py           # Exports MegaLoc/DINOv2/ResNet to ONNX + .onnx.json sidecar
+│   ├── export_vpr_onnx.py           # Exports MegaLoc/DINOv2/ResNet to ONNX + .onnx.json sidecar
+│   └── export_local_planner_onnx.py # Exports ViNT & NoMaD checkpoints to ONNX + TensorRT verification
 └── ros2/
     ├── pixi.toml                    # Multi-distro RoboStack workspace (lyrical default, kilted, jazzy)
     ├── pixi.lock                    # Locked ROS 2 workspace
     ├── scripts/setup_trt_env.sh     # Pixi activation hook for CUDA/TensorRT shared libraries
-    └── src/ulvn_ros2/               # ROS 2 ament_python package (ulvn_planner, ulvn_replay)
+    └── src/ulvn_ros2/               # ROS 2 ament_python package (ulvn_planner, ulvn_local_planner, ulvn_replay)
 ```
 
 ---
@@ -181,9 +184,29 @@ docker compose -f docker-compose.mapping.yml run --rm mapping-cli \
 
 ---
 
-## 3. Exporting the VPR Encoder to ONNX
+## 3. ONNX Export & TensorRT Conversion
 
-Online ROS 2 localization runs **without PyTorch**, using an exported ONNX model and its `.onnx.json` sidecar metadata file.
+Online ROS 2 localization (`ulvn_planner`) and local planning (`ulvn_local_planner`) run **completely without PyTorch or `diffusers`**, using exported ONNX models + `.onnx.json` sidecar manifests accelerated via ONNX Runtime's **`TensorrtExecutionProvider`**.
+
+### Checkpoint Layout (ULVN Retrained vs. Original Authors)
+
+Place PyTorch checkpoints under `checkpoints/` in two subfolders:
+
+```text
+checkpoints/
+├── ulvn/                    # ULVN authors' retrained checkpoints
+│   ├── nomad_ulvn.pth
+│   └── vint_ulvn.pth
+└── original/                # Original ViNT / NoMaD authors' checkpoints (visualnav-transformer)
+    ├── nomad.pth
+    └── vint.pth
+```
+
+Model configs live in `config/model_configs/` (`nomad_ulvn.yaml`, `vint_ulvn.yaml`, `nomad_original.yaml`, `vint_original.yaml`). Note that the original `vint.pth` training checkpoint pickles `warmup_scheduler.GradualWarmupScheduler` in its unused `scheduler` field; `inference_utils/vint_nomad.py` automatically stubs out missing training-only classes during `torch.load` so no legacy `warmup_scheduler` package is needed.
+
+---
+
+### 3.1 Exporting VPR Encoders (MegaLoc / DINOv2 / ResNet)
 
 Export MegaLoc (`320×320` logical size → `322×322` ViT multiple-of-14 model input, `8448`-dim descriptor):
 
@@ -208,6 +231,59 @@ Notes:
 - By default, models are exported with static batch size `1` for minimal TensorRT latency (pass `--dynamic-batch` if dynamic batching is required).
 - The generated `models/megaloc_320x320.onnx.json` sidecar records `arch`, `logical_img_size`, `model_input_size`, `output_dim`, normalization constants, and `sha256`, which `OnnxVPRRuntime` validates against `.topograph` metadata at startup.
 - **FP16 vs FP32 note for MegaLoc:** TensorRT FP32 achieves ~`0.999994` cosine similarity to PyTorch (~16–20 ms/frame on A100), whereas forced TensorRT FP16 (`trt_fp16: true`) runs slightly faster (~10–15 ms/frame) with ~`0.9789` cosine similarity due to DINOv2 + Sinkhorn `logsumexp`/`exp` dynamic range. Set `trt_fp16: false` in `ulvn_planner.yaml` if you require near-bit-exact FP32 descriptors.
+
+---
+
+### 3.2 Exporting ViNT & NoMaD Local Planners (ULVN & Original)
+
+Export **all 4 checkpoints** (`vint_ulvn`, `nomad_ulvn`, `vint_original`, `nomad_original`) and run automated CUDA ORT FP32 + TensorRT FP32/FP16 numerical verification:
+
+```bash
+# Export and verify all 4 models (ULVN retrained + original authors)
+uv run ulvn-export-local-planner \
+  --model all \
+  --output-dir models \
+  --verify-dir /path/to/sample_images
+
+# Or export a specific group or single model:
+#   --model ulvn | original | vint | nomad | vint_ulvn | nomad_ulvn | vint_original | nomad_original
+# Pass --skip-missing if only a subset of checkpoints is present on disk.
+uv run ulvn-export-local-planner --model original --output-dir models
+```
+
+Generated artifacts in `models/`:
+
+| Model Name | ROS 2 Alias | Checkpoint Source | ONNX + Manifest Files |
+| :--- | :--- | :--- | :--- |
+| `nomad_ulvn` *(default)* | — | `checkpoints/ulvn/nomad_ulvn.pth` | `nomad_ulvn.onnx.json`, `nomad_ulvn_vision.onnx`, `nomad_ulvn_noise_pred.onnx` |
+| `vint_ulvn` | — | `checkpoints/ulvn/vint_ulvn.pth` | `vint_ulvn.onnx.json`, `vint_ulvn.onnx` |
+| `nomad_original` | `nomad` | `checkpoints/original/nomad.pth` | `nomad_original.onnx.json`, `nomad_original_vision.onnx`, `nomad_original_noise_pred.onnx` |
+| `vint_original` | `vint` | `checkpoints/original/vint.pth` | `vint_original.onnx.json`, `vint_original.onnx` |
+
+### 3.3 How TensorRT Conversion & Caching Works
+
+You do **not** run a separate `trtexec` step — ONNX Runtime's `TensorrtExecutionProvider` compiles the `.onnx` graphs into GPU-specific TensorRT `.engine` binaries automatically during the first warmup (either during `ulvn-export-local-planner` verification or on first ROS 2 node startup) and caches them persistently in `ULVN_TRT_CACHE_DIR` (`./cache/trt` by default):
+
+1. **ONNX Graph Cleanups for TensorRT:**
+   - **EfficientNet Swish:** `efficientnet_pytorch`'s custom autograd `MemoryEfficientSwish` is replaced with standard `x * sigmoid(x)` (`set_swish(memory_efficient=False)`) so ONNX/TRT fuse it cleanly.
+   - **ViNT:** In-place slice assignments (`action_pred[:, :, :2] = ...`) are rewritten out-of-place (`torch.cat`) to avoid `ScatterND` nodes.
+   - **NoMaD Vision Encoder:** Boolean `src_key_padding_mask` is replaced with explicit float additive attention masks (`0.0` / `-1e9`) so both goal-conditioned (`goal_mask=0`) and goal-masked (`goal_mask=1`) modes run natively on TensorRT, and `dist_pred_net` is fused as a second output.
+   - **NoMaD Diffusion UNet (`noise_pred_net`):** Exported with a dynamic `num_samples` batch axis (`sample`, `timestep`, `global_cond`) and configured with an explicit TensorRT optimization profile (`min=1`, `opt=num_samples`, `max=16`) so one cached engine serves any `num_samples` in `[1, 16]` without recompilation.
+   - **Diffusion Scheduler:** Implemented in pure NumPy (`NumpyDiffusionScheduler` in `ulvn_core/local_planner_runtime.py`) matching `diffusers`'s `squaredcos_cap_v2` DDPM and DDIM schedulers to `< 1e-5`.
+2. **Engine & Timing Cache Behavior:**
+   - **Cold build (first time on a GPU architecture, e.g. `sm80`):** TensorRT profiles tactics across EfficientNet's conv layers and saves `TensorrtExecutionProvider_TRTKernel_*.engine` + `TensorrtExecutionProvider_cache_sm*.timing` into `ULVN_TRT_CACHE_DIR`. The very first EfficientNet model takes ~2–3 minutes; subsequent models sharing the same timing cache compile much faster.
+   - **Warm startup (cached):** Subsequent startups (including inside Docker when `./cache/trt` is bind-mounted to `/var/cache/ulvn/trt`) load the cached `.engine` in **~1–2 seconds**.
+   - **GPU portability:** `.engine` files are tied to the GPU SM architecture and TensorRT version. If you move to a different GPU (e.g. Jetson Orin / RTX 4090 / RTX 5090), simply mount an empty `cache/trt` directory and TensorRT will rebuild engines for that GPU automatically from the same `.onnx` files.
+3. **Verified TensorRT Precision & Latency (NVIDIA A100 80GB):**
+   - **ViNT (`vint_ulvn` & `vint_original`):**
+     - TensorRT FP32: **~4.3 ms/infer**, `max_xy_err <= 1e-6` vs PyTorch.
+     - TensorRT FP16 (`trt_fp16: true`): **~2.0 ms/infer**, `max_xy_err <= 0.002` vs PyTorch.
+   - **NoMaD (`nomad_ulvn` & `nomad_original`, full vision + 10 diffusion steps × 8 samples):**
+     - TensorRT FP32: **~13.0 ms/infer**, `obs_cond` cosine similarity `1.000000`, mean 10-step rollout error `~0.001` (~0.1 mm after metric scaling).
+     - TensorRT FP16 (`trt_fp16: true`): **~11.6 ms/infer**, `obs_cond` cosine similarity `1.000000`, mean 10-step rollout error `~0.006` (~0.5 mm after metric scaling).
+   - Both FP16 and FP32 preserve trajectory accuracy with negligible drift; set `trt_fp16: false` in `ulvn_local_planner.yaml` if you want near-FP32 parity.
+4. **Preventing Silent CPU Fallback:**
+   - Pass `ULVN_INFERENCE_BACKEND=tensorrt` (or `inference_backend:=tensorrt`) in production so the node fails fast if `TensorrtExecutionProvider` cannot initialize (e.g. missing GPU passthrough or CUDA/TensorRT shared libraries). `auto` falls back `TensorRT → CUDA → CPU` and logs the active provider at startup.
 
 ---
 
@@ -241,6 +317,41 @@ To stream a folder of images onto `/camera/image_raw` for testing without a robo
 ```bash
 cd ros2
 ULVN_REPLAY_DIR=/path/to/images pixi run run-replay
+```
+
+To launch the **ViNT / NoMaD ROS 2 local planner** standalone (defaulting to reading subgoal images from `.topograph`):
+
+```bash
+cd ros2
+ULVN_TOPOGRAPH_PATH=$(realpath ../outputs/my_scene.topograph) \
+ULVN_MODELS_DIR=$(realpath ../models) \
+ULVN_TRT_CACHE_DIR=$(realpath ../cache/trt) \
+ULVN_LOCAL_PLANNER_MODEL=nomad_ulvn \
+ULVN_SUBGOAL_INPUT_MODE=topograph \
+ULVN_INFERENCE_BACKEND=tensorrt \
+pixi run run-local-planner
+```
+
+Or launch the **full global + local navigation stack** together:
+
+```bash
+cd ros2
+ULVN_TOPOGRAPH_PATH=$(realpath ../outputs/my_scene.topograph) \
+ULVN_MODELS_DIR=$(realpath ../models) \
+ULVN_TRT_CACHE_DIR=$(realpath ../cache/trt) \
+ULVN_LOCAL_PLANNER_MODEL=nomad_ulvn \
+pixi run run-navigation
+```
+
+To pass subgoal images directly over ROS 2 topics instead of loading from `.topograph`:
+
+```bash
+cd ros2
+pixi run bash -c 'source install/setup.bash && ros2 launch ulvn_ros2 ulvn_navigation.launch.py \
+  topograph_path:=/abs/path/to/my_scene.topograph \
+  subgoal_publish_mode:=image \
+  subgoal_input_mode:=topic \
+  local_planner_model:=vint_ulvn'
 ```
 
 ### Option B: Rootless Docker Compose (`docker-compose.yml`)
@@ -318,12 +429,47 @@ Goals can also be set at startup via `ros2/src/ulvn_ros2/config/ulvn_planner.yam
 
 ---
 
-## 6. Running the Test Suite
+## 6. Working with the ROS 2 Local Planner Node (`ulvn_local_planner`)
+
+### Subgoal Input Modes (`subgoal_input_mode`)
+
+- **`topograph` (default):** Opens `.topograph` read-only (`TopographReader`) with an LRU image cache and listens to `/ulvn/subgoal_name` (`std_msgs/msg/String`) and `/ulvn/subgoal_node_id` (`std_msgs/msg/Int32`). Pairs directly with `ulvn_planner`'s default `subgoal_publish_mode: "name"` for zero-overhead image transport.
+- **`topic`:** Does not require a `.topograph` file; subscribes directly to `/ulvn/subgoal_image` (`sensor_msgs/msg/Image`). Pairs with `ulvn_planner`'s `subgoal_publish_mode: "image"` or `"both"`.
+
+### Topics
+
+| Direction | Topic | Type | Description |
+| :--- | :--- | :--- | :--- |
+| **Sub** | `/camera/image_raw` | `sensor_msgs/msg/Image` | Live RGB/BGR camera feed (buffered into `context_size + 1` rolling window at `rate_hz`) |
+| **Sub** | `/ulvn/subgoal_name` | `std_msgs/msg/String` | Subgoal canonical name in `.topograph` (`subgoal_input_mode=topograph`) |
+| **Sub** | `/ulvn/subgoal_node_id` | `std_msgs/msg/Int32` | Subgoal node index in `.topograph` (`subgoal_input_mode=topograph`) |
+| **Sub** | `/ulvn/subgoal_image` | `sensor_msgs/msg/Image` | Subgoal image directly over ROS 2 (`subgoal_input_mode=topic`) |
+| **Sub** | `/ulvn/reached_goal` | `std_msgs/msg/Bool` | Stops publishing active motion (publishes `[0.0, 0.0]`) when `stop_on_goal_reached=true` |
+| **Pub** | `/ulvn/waypoint` | `std_msgs/msg/Float32MultiArray` | Chosen 2D metric waypoint `[x, y]` scaled by `max_v / frame_rate` |
+| **Pub** | `/ulvn/sampled_actions` | `std_msgs/msg/Float32MultiArray` | Full predicted trajectory (`[0.0, x0, y0, ...]`) |
+| **Pub** | `/ulvn/predicted_distance` | `std_msgs/msg/Float32` | Predicted temporal distance to active subgoal |
+| **Pub (lazy)** | `/ulvn/debug/trajectory_marker` | `visualization_msgs/msg/Marker` | RViz `POINTS` trajectory marker in `base_link`; zero work when subscriber count is `0` |
+| **Pub (lazy)** | `/ulvn/debug/local_subgoal_thumbnail` | `sensor_msgs/msg/Image` | Active subgoal preview thumbnail; zero work when subscriber count is `0` |
+
+### Key Parameters (`ros2/src/ulvn_ros2/config/ulvn_local_planner.yaml`)
+
+- `model_name` / `ULVN_LOCAL_PLANNER_MODEL`: `nomad_ulvn` (default) | `vint_ulvn` | `nomad_original` (alias: `nomad`) | `vint_original` (alias: `vint`)
+- `onnx_model_path` / `ULVN_LOCAL_PLANNER_ONNX_PATH`: optional explicit `.onnx` or `.onnx.json` manifest path
+- `subgoal_input_mode` / `ULVN_SUBGOAL_INPUT_MODE`: `topograph` (default) | `topic`
+- `inference_backend` / `ULVN_INFERENCE_BACKEND`: `auto` | `tensorrt` | `cuda` | `cpu`
+- `trt_fp16`: `true` | `false`
+- `num_samples`: diffusion trajectory batch size for NoMaD (default `8`)
+- `scheduler_type`: `""` (use model manifest default `ddpm`) | `ddpm` | `ddim`
+- `max_v` (`0.3`), `max_w` (`0.4`), `frame_rate` (`4.0`), `rate_hz` (`4.0`), `waypoint_idx` (`3`), `stop_on_goal_reached` (`true`)
+
+---
+
+## 7. Running the Test Suite
 
 ```bash
-# Core .topograph, ingestion, Web UI job manager, and ONNX/TensorRT export tests
-uv run pytest tests/test_topograph.py tests/test_ingest.py tests/test_web_jobs.py tests/test_onnx_export.py -v
+# Core .topograph, ingestion, Web UI job manager, VPR & local planner ONNX/TensorRT export tests
+uv run pytest tests/test_topograph.py tests/test_ingest.py tests/test_web_jobs.py tests/test_onnx_export.py tests/test_local_planner_export.py -v
 
-# ROS 2 image utilities and planner node tests
+# ROS 2 image utilities, global planner, and local planner node tests
 cd ros2 && pixi run pytest ../tests/test_ros2_node.py -v
 ```

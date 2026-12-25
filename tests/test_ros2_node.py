@@ -23,6 +23,7 @@ if str(ROS2_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(ROS2_PKG_ROOT))
 
 from ulvn_ros2.image_utils import make_thumbnail_pil, pil_to_ros_image, ros_image_to_pil  # noqa: E402
+from ulvn_ros2.local_planner_node import UlvnLocalPlannerNode  # noqa: E402
 from ulvn_ros2.planner_node import UlvnPlannerNode  # noqa: E402
 
 
@@ -169,5 +170,244 @@ def test_planner_node_goals_and_lazy_thumbnails(tmp_path: Path, monkeypatch) -> 
 
         sub_node.destroy_node()
         planner.destroy_node()
+    finally:
+        rclpy.shutdown()
+
+
+class _StubLocalPlannerRuntime:
+    """Deterministic stub local planner runtime for testing UlvnLocalPlannerNode."""
+
+    def __init__(self, model_type: str = "nomad", context_size: int = 3, len_traj_pred: int = 8) -> None:
+        self.model_type = model_type
+        self.model_name = f"{model_type}_stub"
+        self.context_size = context_size
+        self.len_traj_pred = len_traj_pred
+        self.image_size = (96, 96)
+        self.normalize = True
+        self.active_provider = "StubCPU"
+        self.last_goal_mean: tuple[float, float, float] | None = None
+
+    def predict(self, obs_images, goal_image=None, *, num_samples: int = 8, **kwargs):
+        from ulvn_core.local_planner_runtime import LocalPlannerPrediction
+
+        assert len(obs_images) == self.context_size + 1
+        assert goal_image is not None
+        mean_rgb = tuple(float(v) for v in np.asarray(goal_image.convert("RGB"), dtype=np.float32).mean(axis=(0, 1)))
+        self.last_goal_mean = mean_rgb
+        # Deterministic trajectory scaled by red channel so tests verify which subgoal image was used
+        step_x = 1.0 + mean_rgb[0] / 255.0
+        traj = np.zeros((num_samples, self.len_traj_pred, 2), dtype=np.float32)
+        for k in range(self.len_traj_pred):
+            traj[:, k, 0] = step_x * (k + 1)
+            traj[:, k, 1] = 0.25 * (k + 1)
+        return LocalPlannerPrediction(actions=traj, distance=3.5, raw_actions=traj)
+
+
+def test_local_planner_node_topograph_mode_default(tmp_path: Path, monkeypatch) -> None:
+    from std_msgs.msg import Bool, Float32, Float32MultiArray
+
+    topo_path = _build_synthetic_topograph(tmp_path)
+    monkeypatch.setenv("ULVN_TOPOGRAPH_PATH", str(topo_path))
+    monkeypatch.delenv("ULVN_SUBGOAL_INPUT_MODE", raising=False)
+
+    stub = _StubLocalPlannerRuntime(model_type="nomad", context_size=3, len_traj_pred=8)
+
+    rclpy.init()
+    try:
+        with patch("ulvn_ros2.local_planner_node.load_local_planner_runtime", return_value=stub):
+            local_node = UlvnLocalPlannerNode()
+
+        assert local_node.subgoal_input_mode == "topograph"
+        assert local_node.topograph is not None
+
+        waypoints = []
+        sampled = []
+        dists = []
+        sub_node = rclpy.create_node("test_local_sub")
+        sub_node.create_subscription(Float32MultiArray, "/ulvn/waypoint", lambda m: waypoints.append(list(m.data)), 10)
+        sub_node.create_subscription(Float32MultiArray, "/ulvn/sampled_actions", lambda m: sampled.append(list(m.data)), 10)
+        sub_node.create_subscription(Float32, "/ulvn/predicted_distance", lambda m: dists.append(float(m.data)), 10)
+
+        for _ in range(5):
+            rclpy.spin_once(local_node, timeout_sec=0.02)
+            rclpy.spin_once(sub_node, timeout_sec=0.02)
+
+        stamp = sub_node.get_clock().now().to_msg()
+        # Deliver subgoal by image name inside .topograph (node 0 = red)
+        local_node._on_subgoal_name(String(data="000000.jpg"))
+        assert local_node._current_subgoal_node_id == 0
+
+        # Spy on lazy debug builders: with 0 subscribers, they must NEVER be called
+        with (
+            patch.object(local_node, "_build_trajectory_marker", wraps=local_node._build_trajectory_marker) as marker_spy,
+            patch.object(local_node, "_get_subgoal_thumbnail_msg", wraps=local_node._get_subgoal_thumbnail_msg) as thumb_spy,
+        ):
+            # Feed context_size + 1 = 4 frames
+            for _ in range(4):
+                local_node._on_image(pil_to_ros_image(Image.new("RGB", (320, 240), (10, 20, 30)), stamp))
+                local_node._on_timer()
+
+            for _ in range(20):
+                rclpy.spin_once(sub_node, timeout_sec=0.05)
+                if waypoints and sampled and dists:
+                    break
+
+            assert marker_spy.call_count == 0
+            assert thumb_spy.call_count == 0
+            assert len(waypoints) >= 1
+            assert len(waypoints[-1]) == 2
+            # Node 0 is red (~255,0,0) -> step_x ~= 2.0, waypoint_idx=3 -> k+1=4 -> raw x~=8.0, scaled by 0.3/4.0 = 0.075 -> ~0.6
+            assert waypoints[-1][0] == pytest.approx(2.0 * 4 * (0.3 / 4.0), rel=0.05)
+            assert dists[-1] == pytest.approx(3.5)
+            assert len(sampled[-1]) == 1 + 8 * 2
+
+        # Goal reached -> stops robot with [0.0, 0.0]
+        prev_len = len(waypoints)
+        local_node._on_reached_goal(Bool(data=True))
+        local_node._on_image(pil_to_ros_image(Image.new("RGB", (320, 240), (10, 20, 30)), stamp))
+        local_node._on_timer()
+        for _ in range(20):
+            rclpy.spin_once(sub_node, timeout_sec=0.05)
+            if len(waypoints) > prev_len:
+                break
+        assert waypoints[-1] == [0.0, 0.0]
+
+        sub_node.destroy_node()
+        local_node.destroy_node()
+    finally:
+        rclpy.shutdown()
+
+
+def test_local_planner_node_topic_mode(monkeypatch) -> None:
+    from std_msgs.msg import Float32MultiArray
+
+    monkeypatch.delenv("ULVN_TOPOGRAPH_PATH", raising=False)
+    monkeypatch.setenv("ULVN_SUBGOAL_INPUT_MODE", "topic")
+
+    stub = _StubLocalPlannerRuntime(model_type="vint", context_size=5, len_traj_pred=5)
+
+    rclpy.init()
+    try:
+        with patch("ulvn_ros2.local_planner_node.load_local_planner_runtime", return_value=stub):
+            local_node = UlvnLocalPlannerNode()
+
+        assert local_node.subgoal_input_mode == "topic"
+        assert local_node.topograph is None
+
+        waypoints = []
+        sub_node = rclpy.create_node("test_local_topic_sub")
+        sub_node.create_subscription(Float32MultiArray, "/ulvn/waypoint", lambda m: waypoints.append(list(m.data)), 10)
+
+        for _ in range(5):
+            rclpy.spin_once(local_node, timeout_sec=0.02)
+            rclpy.spin_once(sub_node, timeout_sec=0.02)
+
+        stamp = sub_node.get_clock().now().to_msg()
+        # Deliver subgoal directly as a ROS Image (blue -> red channel = 0 -> step_x = 1.0)
+        local_node._on_subgoal_image(pil_to_ros_image(Image.new("RGB", (160, 120), (0, 0, 255)), stamp))
+        assert local_node._current_subgoal_pil is not None
+
+        # Feed context_size + 1 = 6 frames
+        for _ in range(6):
+            local_node._on_image(pil_to_ros_image(Image.new("RGB", (160, 120), (50, 50, 50)), stamp))
+            local_node._on_timer()
+
+        for _ in range(20):
+            rclpy.spin_once(sub_node, timeout_sec=0.05)
+            if waypoints:
+                break
+
+        assert len(waypoints) >= 1
+        assert waypoints[-1][0] == pytest.approx(1.0 * 4 * (0.3 / 4.0), rel=0.05)
+
+        sub_node.destroy_node()
+        local_node.destroy_node()
+    finally:
+        rclpy.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("model_name", "subgoal_mode"),
+    [
+        ("nomad_ulvn", "topograph"),
+        ("vint_ulvn", "topic"),
+        ("nomad_original", "topograph"),
+        ("vint_original", "topic"),
+    ],
+)
+def test_local_planner_node_real_tensorrt_in_pixi(model_name: str, subgoal_mode: str, monkeypatch) -> None:
+    """End-to-end ROS 2 test running real TensorRT ViNT/NoMaD models inside Pixi (zero PyTorch)."""
+    from std_msgs.msg import Float32, Float32MultiArray
+    from ulvn_core.topograph import TopographReader
+
+    repo_root = Path(__file__).resolve().parents[1]
+    topo_path = repo_root / "outputs" / "tennis_gate.topograph"
+    models_dir = repo_root / "models"
+    trt_cache = repo_root / "cache" / "trt"
+    if not topo_path.is_file() or not (models_dir / f"{model_name}.onnx.json").is_file():
+        pytest.skip("Real .topograph or exported local planner ONNX model not present")
+
+    import onnxruntime as ort
+    from ulvn_core.vpr_runtime import prepare_ort_cuda_trt_env
+
+    prepare_ort_cuda_trt_env()
+    if "TensorrtExecutionProvider" not in ort.get_available_providers():
+        pytest.skip("TensorrtExecutionProvider not available")
+
+    monkeypatch.setenv("ULVN_LOCAL_PLANNER_MODEL", model_name)
+    monkeypatch.setenv("ULVN_MODELS_DIR", str(models_dir))
+    monkeypatch.setenv("ULVN_TRT_CACHE_DIR", str(trt_cache))
+    monkeypatch.setenv("ULVN_INFERENCE_BACKEND", "tensorrt")
+    monkeypatch.setenv("ULVN_SUBGOAL_INPUT_MODE", subgoal_mode)
+    if subgoal_mode == "topograph":
+        monkeypatch.setenv("ULVN_TOPOGRAPH_PATH", str(topo_path))
+    else:
+        monkeypatch.delenv("ULVN_TOPOGRAPH_PATH", raising=False)
+
+    # Grab real frames from .topograph for realistic inference inputs
+    reader = TopographReader(topo_path)
+    frames = [reader.get_pil_image(i) for i in range(7)]
+    subgoal_name = reader.image_names[5]
+    subgoal_img = frames[5]
+    reader.close()
+
+    rclpy.init()
+    try:
+        local_node = UlvnLocalPlannerNode()
+        assert "TensorrtExecutionProvider" in local_node.runtime.active_provider
+
+        waypoints = []
+        dists = []
+        sub_node = rclpy.create_node(f"test_real_trt_sub_{model_name}")
+        sub_node.create_subscription(Float32MultiArray, "/ulvn/waypoint", lambda m: waypoints.append(list(m.data)), 10)
+        sub_node.create_subscription(Float32, "/ulvn/predicted_distance", lambda m: dists.append(float(m.data)), 10)
+
+        for _ in range(5):
+            rclpy.spin_once(local_node, timeout_sec=0.02)
+            rclpy.spin_once(sub_node, timeout_sec=0.02)
+
+        stamp = sub_node.get_clock().now().to_msg()
+        if subgoal_mode == "topograph":
+            local_node._on_subgoal_name(String(data=subgoal_name))
+        else:
+            local_node._on_subgoal_image(pil_to_ros_image(subgoal_img, stamp))
+
+        needed = local_node.runtime.context_size + 1
+        for i in range(needed):
+            local_node._on_image(pil_to_ros_image(frames[i], stamp))
+            local_node._on_timer()
+
+        for _ in range(20):
+            rclpy.spin_once(sub_node, timeout_sec=0.05)
+            if waypoints and dists:
+                break
+
+        assert len(waypoints) >= 1
+        assert len(waypoints[-1]) == 2
+        assert all(np.isfinite(v) for v in waypoints[-1])
+        assert np.isfinite(dists[-1])
+
+        sub_node.destroy_node()
+        local_node.destroy_node()
     finally:
         rclpy.shutdown()

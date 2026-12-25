@@ -23,6 +23,7 @@ setup(
     entry_points={
         "console_scripts": [
             "ulvn_planner = ulvn_ros2.planner_node:main",
+            "ulvn_local_planner = ulvn_ros2.local_planner_node:main",
             "ulvn_replay = ulvn_ros2.replay_node:main",
         ],
     },

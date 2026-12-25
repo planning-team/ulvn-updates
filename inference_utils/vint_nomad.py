@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pickle
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -74,6 +75,40 @@ def _extract_state_dict(checkpoint: Any) -> Dict[str, torch.Tensor]:
     raise TypeError(f"Unsupported checkpoint type: {type(checkpoint)!r}")
 
 
+def _load_checkpoint_file(checkpoint_path: str, map_location: Any) -> Any:
+    """Load a PyTorch checkpoint, stubbing out training-only pickled classes (e.g. warmup_scheduler)."""
+
+    try:
+        return torch.load(checkpoint_path, map_location=map_location, weights_only=False)
+    except ModuleNotFoundError:
+        class _StubObject:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def __setstate__(self, state: Any) -> None:
+                if isinstance(state, dict):
+                    self.__dict__.update(state)
+
+        class _SafeUnpickler(pickle.Unpickler):
+            def find_class(self, module: str, name: str) -> Any:
+                try:
+                    return super().find_class(module, name)
+                except ModuleNotFoundError:
+                    return _StubObject
+
+        class _SafePickleModule:
+            Unpickler = _SafeUnpickler
+            load = staticmethod(pickle.load)
+            loads = staticmethod(pickle.loads)
+
+        return torch.load(
+            checkpoint_path,
+            map_location=map_location,
+            weights_only=False,
+            pickle_module=_SafePickleModule,
+        )
+
+
 def _strip_state_dict_prefixes(state_dict: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
     cleaned = {}
     for key, value in state_dict.items():
@@ -98,7 +133,7 @@ class BaseInferenceTrainer(ABC):
         pass
 
     def _load_checkpoint(self, checkpoint_path: str) -> None:
-        checkpoint = torch.load(checkpoint_path, map_location=self.device)
+        checkpoint = _load_checkpoint_file(checkpoint_path, map_location=self.device)
         state_dict = _strip_state_dict_prefixes(_extract_state_dict(checkpoint))
         missing, unexpected = self.model.load_state_dict(state_dict, strict=False)
         self.checkpoint_missing_keys = list(missing)

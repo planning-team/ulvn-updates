@@ -1,22 +1,32 @@
-# Copy this file to config/models.yaml and edit checkpoint paths after
-# downloading the released local-planner weights.
+# Copy this file to config/models.yaml and edit checkpoint paths if needed.
 #
 # config_path is resolved relative to this file. ckpt_path may be relative or
-# absolute.
+# absolute. Supports both ULVN-retrained checkpoints (checkpoints/ulvn/) and
+# original ViNT/NoMaD authors' checkpoints (checkpoints/original/).
 
+# ULVN authors' retrained checkpoints
 nomad_ulvn:
   config_path: model_configs/nomad_ulvn.yaml
-  ckpt_path: ../checkpoints/local_planner/nomad_ulvn.pth
+  ckpt_path: ../checkpoints/ulvn/nomad_ulvn.pth
 
 vint_ulvn:
   config_path: model_configs/vint_ulvn.yaml
-  ckpt_path: ../checkpoints/local_planner/vint_ulvn.pth
+  ckpt_path: ../checkpoints/ulvn/vint_ulvn.pth
 
-# Backward-compatible short aliases used by examples and launch docs.
+# Original ViNT / NoMaD authors' checkpoints
+nomad_original:
+  config_path: model_configs/nomad_original.yaml
+  ckpt_path: ../checkpoints/original/nomad.pth
+
+vint_original:
+  config_path: model_configs/vint_original.yaml
+  ckpt_path: ../checkpoints/original/vint.pth
+
+# Short aliases pointing to the original authors' checkpoints
 nomad:
-  config_path: model_configs/nomad_ulvn.yaml
-  ckpt_path: ../checkpoints/local_planner/nomad_ulvn.pth
+  config_path: model_configs/nomad_original.yaml
+  ckpt_path: ../checkpoints/original/nomad.pth
 
 vint:
-  config_path: model_configs/vint_ulvn.yaml
-  ckpt_path: ../checkpoints/local_planner/vint_ulvn.pth
+  config_path: model_configs/vint_original.yaml
+  ckpt_path: ../checkpoints/original/vint.pth

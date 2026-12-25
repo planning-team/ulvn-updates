@@ -159,8 +159,10 @@ checkpoints, and SHA-256 checksum manifest from **Files and versions**.
 | --- | --- | --- |
 | `ulvn_sim_reproduction.tar.gz` | Extract at the repository root to populate `data/ulvn_sim/` | ULVN access request above |
 | GRScenes assets | `assets/GRScenes-100/` | [GRScenes on Hugging Face](https://huggingface.co/datasets/InternRobotics/GRScenes) |
-| NoMaD checkpoint | `checkpoints/local_planner/nomad_ulvn.pth` | ULVN access request above |
-| ViNT checkpoint | `checkpoints/local_planner/vint_ulvn.pth` | ULVN access request above |
+| ULVN NoMaD checkpoint | `checkpoints/ulvn/nomad_ulvn.pth` | ULVN access request above |
+| ULVN ViNT checkpoint | `checkpoints/ulvn/vint_ulvn.pth` | ULVN access request above |
+| Original NoMaD checkpoint | `checkpoints/original/nomad.pth` | [visualnav-transformer](https://github.com/robodhruv/visualnav-transformer) |
+| Original ViNT checkpoint | `checkpoints/original/vint.pth` | [visualnav-transformer](https://github.com/robodhruv/visualnav-transformer) |
 
 Use the official links or loaders below to prepare third-party checkpoints.
 

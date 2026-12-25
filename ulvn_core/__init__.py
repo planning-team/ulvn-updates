@@ -24,12 +24,23 @@ from .topograph import (
     TopographReader,
     TopographWriter,
 )
+from .local_planner_runtime import (
+    LocalPlannerPrediction,
+    NumpyDiffusionScheduler,
+    OnnxNoMaDRuntime,
+    OnnxViNTRuntime,
+    load_local_planner_runtime,
+)
 from .vpr_runtime import OnnxVPRRuntime, VPRRuntime
 
 __all__ = [
     "BeliefAwareSubgoalSearch",
+    "LocalPlannerPrediction",
     "NodeImageInput",
+    "NumpyDiffusionScheduler",
+    "OnnxNoMaDRuntime",
     "OnnxVPRRuntime",
+    "OnnxViNTRuntime",
     "PlaceRecognition",
     "PlanState",
     "TopographMetadata",
@@ -37,6 +48,7 @@ __all__ = [
     "TopographWriter",
     "TopomapData",
     "VPRRuntime",
+    "load_local_planner_runtime",
     "load_topomap",
     "load_topomap_from_topograph",
     "read_image_paths",

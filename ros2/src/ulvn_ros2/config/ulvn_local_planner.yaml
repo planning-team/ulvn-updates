@@ -1,0 +1,33 @@
+ulvn_local_planner_node:
+  ros__parameters:
+    model_name: "nomad_ulvn"
+    onnx_model_path: ""
+    models_dir: ""
+    trt_cache_dir: ""
+    inference_backend: "auto"
+    trt_fp16: true
+    device_id: 0
+    num_samples: 8
+    scheduler_type: ""
+    num_inference_steps: 0
+    subgoal_input_mode: "topograph"
+    topograph_path: ""
+    image_topic: "/camera/image_raw"
+    image_qos_reliability: "best_effort"
+    subgoal_name_topic: "/ulvn/subgoal_name"
+    subgoal_node_id_topic: "/ulvn/subgoal_node_id"
+    subgoal_image_topic: "/ulvn/subgoal_image"
+    reached_goal_topic: "/ulvn/reached_goal"
+    waypoint_topic: "/ulvn/waypoint"
+    sampled_actions_topic: "/ulvn/sampled_actions"
+    distance_topic: "/ulvn/predicted_distance"
+    trajectory_marker_topic: "/ulvn/debug/trajectory_marker"
+    subgoal_thumbnail_topic: "/ulvn/debug/local_subgoal_thumbnail"
+    rate_hz: 4.0
+    max_v: 0.3
+    max_w: 0.4
+    frame_rate: 4.0
+    waypoint_idx: 3
+    stop_on_goal_reached: true
+    base_frame_id: "base_link"
+    thumbnail_max_size: 256

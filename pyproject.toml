@@ -43,6 +43,9 @@ export = [
     "onnxruntime-gpu[cuda,cudnn]>=1.20,<1.26",
     "tensorrt-cu12>=10.0,<11.0",
     "tensorrt-cu12-libs>=10.0,<11.0",
+    "efficientnet-pytorch>=0.7.1",
+    "diffusers>=0.25.0",
+    "einops>=0.7.0",
 ]
 dev = [
     "pytest>=8.0",
@@ -53,6 +56,7 @@ dev = [
 ulvn-map = "ulvn_mapping.pipeline:cli_main"
 ulvn-map-web = "ulvn_web.app:cli_main"
 ulvn-export-onnx = "scripts.export_vpr_onnx:main"
+ulvn-export-local-planner = "scripts.export_local_planner_onnx:main"
 ulvn-validate = "scripts.validate_topomap:main"
 
 [tool.hatch.build.targets.wheel]
