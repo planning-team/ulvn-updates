@@ -48,6 +48,8 @@ def _normalize_model_name(name: str) -> str:
         return "vint_original"
     if low == "flownav":
         return "flownav_original"
+    if low == "logonav":
+        return "logonav_original"
     return name.strip()
 
 
@@ -185,6 +187,11 @@ class UlvnLocalPlannerNode(Node):
         model_name = _normalize_model_name(
             str(self.get_parameter("model_name").value or fallback_model)
         )
+        if model_name == "logonav_original":
+            raise ValueError(
+                "LoGoNav is conditioned on metric PointStamped goals (not subgoal images); "
+                "use executable 'ulvn_logonav_planner' (ulvn_logonav_planner.launch.py) instead."
+            )
         model_target = onnx_path_str if (onnx_path_str and not is_pytorch) else model_name
 
         trt_fp16 = bool(self.get_parameter("trt_fp16").value)

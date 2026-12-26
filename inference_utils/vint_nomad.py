@@ -14,6 +14,7 @@ from diffusers import DDIMScheduler, DDPMScheduler
 
 from diffusion_policy.model.diffusion.conditional_unet1d import ConditionalUnet1D
 from vint_train.models.flownav.flownav_vint import DEFAULT_DEPTH_CFG, FlowNav_ViNT
+from vint_train.models.logonav.logonav import LoGoNav
 from vint_train.models.nomad.nomad import DenseNetwork, NoMaD
 from vint_train.models.nomad.nomad_vint import NoMaD_ViNT, replace_bn_with_gn
 from vint_train.models.vint.vint import ViNT
@@ -473,4 +474,77 @@ class InferenceFlowNavTrainer(BaseInferenceTrainer):
             num_samples=num_samples,
             k_steps=k_steps,
         )
+        return actions
+
+
+class InferenceLoGoNavTrainer(BaseInferenceTrainer):
+    """LoGoNav metric local-goal visual navigation inference wrapper (IL_gps / MBRA)."""
+
+    def __init__(self, config: Dict[str, Any], checkpoint_path: str):
+        super().__init__(config, checkpoint_path)
+        self.metric_waypoint_spacing = float(self.config.get("metric_waypoint_spacing", 0.25))
+        self.goal_max_dist_m = float(self.config.get("goal_max_dist_m", 30.0))
+        self.goal_heading_mode = str(self.config.get("goal_heading_mode", "bearing")).strip().lower()
+
+    def _create_model(self) -> torch.nn.Module:
+        required = [
+            "image_size",
+            "context_size",
+            "len_traj_pred",
+            "learn_angle",
+            "obs_encoder",
+            "obs_encoding_size",
+            "mha_num_attention_heads",
+            "mha_num_attention_layers",
+            "mha_ff_dim_factor",
+        ]
+        missing = [key for key in required if key not in self.config]
+        if missing:
+            raise KeyError(f"LoGoNav config missing required keys: {missing}")
+        return LoGoNav(
+            context_size=self.config["context_size"],
+            len_traj_pred=self.config["len_traj_pred"],
+            learn_angle=self.config["learn_angle"],
+            obs_encoder=self.config["obs_encoder"],
+            obs_encoding_size=self.config["obs_encoding_size"],
+            late_fusion=bool(self.config.get("late_fusion", False)),
+            mha_num_attention_heads=self.config["mha_num_attention_heads"],
+            mha_num_attention_layers=self.config["mha_num_attention_layers"],
+            mha_ff_dim_factor=self.config["mha_ff_dim_factor"],
+            decoder_output_layers=self.config.get("decoder_output_layers"),
+        )
+
+    @torch.no_grad()
+    def predict_with_goal_pose(
+        self,
+        obs_images: torch.Tensor,
+        goal_pose: torch.Tensor,
+        *,
+        euclidean_dist_m: Optional[float] = None,
+    ) -> Tuple[np.ndarray, float, np.ndarray]:
+        if goal_pose.ndim == 1:
+            goal_pose = goal_pose.unsqueeze(0)
+        goal_pose = goal_pose.to(device=self.device, dtype=torch.float32)
+        pred = self.model(obs_images, goal_pose)
+        raw_actions = to_numpy(pred).astype(np.float32, copy=False)
+        xy_actions = raw_actions[:, :, :2].copy() if self.config.get("learn_angle", True) else raw_actions.copy()
+        if euclidean_dist_m is None:
+            gp_np = to_numpy(goal_pose)[0]
+            euclidean_dist_m = float(np.hypot(gp_np[0], gp_np[1]) * self.metric_waypoint_spacing)
+        return xy_actions, float(euclidean_dist_m), raw_actions
+
+    @torch.no_grad()
+    def action_inference(
+        self,
+        obs_images: torch.Tensor,
+        goal_images: Optional[torch.Tensor] = None,
+        num_samples: int = 1,
+        *,
+        goal_pose: Optional[torch.Tensor] = None,
+    ):
+        del num_samples
+        gp = goal_pose if goal_pose is not None else goal_images
+        if gp is None:
+            gp = torch.tensor([[20.0, 0.0, 1.0, 0.0]], dtype=torch.float32, device=self.device)
+        actions, _dist, _raw = self.predict_with_goal_pose(obs_images, gp)
         return actions

@@ -28,9 +28,11 @@ from .local_planner_runtime import (
     LocalPlannerPrediction,
     NumpyDiffusionScheduler,
     OnnxFlowNavRuntime,
+    OnnxLoGoNavRuntime,
     OnnxNoMaDRuntime,
     OnnxViNTRuntime,
     PytorchLocalPlannerRuntime,
+    format_logonav_goal_pose,
     load_local_planner_runtime,
 )
 from .pd_controller import (
@@ -47,6 +49,7 @@ __all__ = [
     "NodeImageInput",
     "NumpyDiffusionScheduler",
     "OnnxFlowNavRuntime",
+    "OnnxLoGoNavRuntime",
     "OnnxNoMaDRuntime",
     "OnnxVPRRuntime",
     "OnnxViNTRuntime",
@@ -62,6 +65,7 @@ __all__ = [
     "VPRRuntime",
     "clip_angle",
     "compute_pd_velocity",
+    "format_logonav_goal_pose",
     "load_local_planner_runtime",
     "load_topomap",
     "load_topomap_from_topograph",

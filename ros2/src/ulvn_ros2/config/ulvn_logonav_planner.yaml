@@ -1,0 +1,37 @@
+ulvn_logonav_planner_node:
+  ros__parameters:
+    model_name: "logonav_original"
+    onnx_model_path: ""
+    models_dir: ""
+    checkpoint_path: ""
+    model_config_path: ""
+    checkpoints_dir: ""
+    trt_cache_dir: ""
+    inference_backend: "auto"
+    trt_fp16: false
+    device_id: 0
+    goal_point_topic: "/ulvn/goal_point"
+    goal_pose_topic: "/ulvn/goal_pose"
+    base_frame_id: "base_link"
+    goal_heading_mode: "bearing"
+    goal_max_dist_m: 30.0
+    goal_reached_dist_m: 0.0
+    goal_timeout_sec: 0.0
+    tf_timeout_sec: 0.1
+    use_latest_tf: true
+    image_topic: "/camera/image_raw"
+    image_qos_reliability: "best_effort"
+    reached_goal_topic: "/ulvn/reached_goal"
+    waypoint_topic: "/ulvn/waypoint"
+    sampled_actions_topic: "/ulvn/sampled_actions"
+    distance_topic: "/ulvn/predicted_distance"
+    trajectory_marker_topic: "/ulvn/debug/trajectory_marker"
+    local_goal_marker_topic: "/ulvn/debug/local_goal_marker"
+    rate_hz: 4.0
+    max_v: 0.3
+    max_w: 0.4
+    frame_rate: 4.0
+    waypoint_idx: 2
+    publish_4d_waypoint: true
+    pad_context_on_start: false
+    stop_on_goal_reached: true

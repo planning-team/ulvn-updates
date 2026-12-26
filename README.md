@@ -35,8 +35,8 @@ ULVN builds a navigable topological graph directly from unordered RGB images,
 then performs vision-only localization, planning, and dynamic replanning without
 odometry, depth, LiDAR, or temporal capture priors.
 
-> **Modernized Deployment Stack (`uv`, `pixi`, `.topograph`, Web UI, ONNX/TensorRT & Vanilla PyTorch, FlowNav, ROS 2, Rootless Docker):**
-> See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for the updated infrastructure, single-file `.topograph` maps, mapping Web UI, ONNX/TensorRT and vanilla PyTorch local-planner runtimes for **ViNT, NoMaD, and FlowNav** (`ulvn_local_planner` & `ulvn_flownav_planner`), ROS 2 PD velocity controller (`ulvn_pd_controller`), and ROS 2 / Docker launch instructions.
+> **Modernized Deployment Stack (`uv`, `pixi`, `.topograph`, Web UI, ONNX/TensorRT & Vanilla PyTorch, FlowNav & LoGoNav, ROS 2, Rootless Docker):**
+> See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for the updated infrastructure, single-file `.topograph` maps, mapping Web UI, ONNX/TensorRT FP32 and vanilla PyTorch FP32 local-planner runtimes for **ViNT, NoMaD, FlowNav, and LoGoNav** (`ulvn_local_planner`, `ulvn_flownav_planner`, `ulvn_logonav_planner`), ROS 2 PD velocity controller (`ulvn_pd_controller`), and ROS 2 / Docker launch instructions.
 
 ---
 
@@ -142,7 +142,7 @@ NoMaD checkpoints are distributed outside Git; place the released files under
 The example local-planner configs define both the ULVN-retrained and original ViNT/NoMaD/FlowNav model entries:
 
 - `config/model_configs/nomad_ulvn.yaml` and `config/model_configs/vint_ulvn.yaml` for the ULVN checkpoints.
-- `config/model_configs/nomad_original.yaml`, `config/model_configs/vint_original.yaml`, and `config/model_configs/flownav_original.yaml` for the upstream `visualnav-transformer` and `FlowNav` checkpoints (aliased as `nomad`, `vint`, and `flownav`).
+- `config/model_configs/nomad_original.yaml`, `config/model_configs/vint_original.yaml`, `config/model_configs/flownav_original.yaml`, and `config/model_configs/logonav_original.yaml` for the upstream `visualnav-transformer`, `FlowNav`, and `LoGoNav` (MBRA) checkpoints (aliased as `nomad`, `vint`, `flownav`, and `logonav`).
 
 Copy `config/models.example.yaml` to `config/models.yaml`, then verify
 `ckpt_path` points to your checkpoint files under `checkpoints/`.
@@ -163,6 +163,7 @@ checkpoints, and SHA-256 checksum manifest from **Files and versions**.
 | Original NoMaD checkpoint | `checkpoints/original/nomad.pth` | [visualnav-transformer](https://github.com/robodhruv/visualnav-transformer) |
 | Original ViNT checkpoint | `checkpoints/original/vint.pth` | [visualnav-transformer](https://github.com/robodhruv/visualnav-transformer) |
 | Original FlowNav checkpoint | `checkpoints/original/flownav.pth` | [FlowNav (`flownav_weights.pth`)](https://github.com/utkarsh-mishra-19/flownav) |
+| Original LoGoNav checkpoint | `checkpoints/original/logonav.pth` | [MBRA / LoGoNav (`logonav.pth`)](https://huggingface.co/NHirose/MBRA_project_models/tree/main) |
 
 Use the official links or loaders below to prepare third-party checkpoints.
 

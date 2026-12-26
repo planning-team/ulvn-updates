@@ -120,6 +120,48 @@ services:
               count: 1
               capabilities: [gpu]
 
+  ulvn-logonav-planner:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.ros2
+      args:
+        ROS_DISTRO: ${ROS_DISTRO:-lyrical}
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
+    image: ulvn-ros2:${ROS_DISTRO:-lyrical}
+    user: "${UID:-1000}:${GID:-1000}"
+    profiles: ["logonav"]
+    network_mode: host
+    ipc: host
+    environment:
+      ULVN_MODELS_DIR: /var/cache/ulvn/models
+      ULVN_CHECKPOINTS_DIR: /var/cache/ulvn/checkpoints
+      ULVN_TRT_CACHE_DIR: /var/cache/ulvn/trt
+      ULVN_INFERENCE_BACKEND: ${ULVN_LOCAL_INFERENCE_BACKEND:-${ULVN_INFERENCE_BACKEND:-auto}}
+      ULVN_TRT_FP16: ${ULVN_TRT_FP16:-false}
+      ULVN_IMAGE_TOPIC: ${ULVN_IMAGE_TOPIC:-/camera/image_raw}
+      ULVN_LOGONAV_MODEL: ${ULVN_LOGONAV_MODEL:-logonav_original}
+      ULVN_GOAL_POINT_TOPIC: ${ULVN_GOAL_POINT_TOPIC:-/ulvn/goal_point}
+      ULVN_GOAL_POSE_TOPIC: ${ULVN_GOAL_POSE_TOPIC:-/ulvn/goal_pose}
+      ULVN_BASE_FRAME_ID: ${ULVN_BASE_FRAME_ID:-base_link}
+      ULVN_LOGONAV_GOAL_HEADING_MODE: ${ULVN_LOGONAV_GOAL_HEADING_MODE:-bearing}
+      ULVN_MAX_V: ${ULVN_MAX_V:-0.3}
+      ULVN_MAX_W: ${ULVN_MAX_W:-0.4}
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+      RMW_IMPLEMENTATION: ${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
+    volumes:
+      - "${ULVN_MODELS_DIR:-./models}:/var/cache/ulvn/models:ro"
+      - "${ULVN_CHECKPOINTS_DIR:-./checkpoints}:/var/cache/ulvn/checkpoints:ro"
+      - "${ULVN_TRT_CACHE_DIR:-./cache/trt}:/var/cache/ulvn/trt:rw"
+    command: ["ros2", "launch", "ulvn_ros2", "ulvn_logonav_planner.launch.py"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
   ulvn-pd-controller:
     build:
       context: .

@@ -1,0 +1,23 @@
+# Original LoGoNav checkpoint configuration (NHirose/Learning-to-Drive-Anywhere-with-MBRA)
+model_type: logonav
+goal_type: point
+obs_encoder: efficientnet-b0
+obs_encoding_size: 1024
+goal_encoding_size: 1024
+late_fusion: false
+mha_num_attention_heads: 4
+mha_num_attention_layers: 4
+mha_ff_dim_factor: 4
+decoder_output_layers: [256, 128, 64, 32]
+
+normalize: true
+metric_waypoint_spacing: 0.25
+goal_max_dist_m: 30.0
+goal_heading_mode: bearing
+
+context_type: temporal
+context_size: 5
+len_traj_pred: 8
+learn_angle: true
+image_size: [96, 96]
+frame_rate: 4

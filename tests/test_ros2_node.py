@@ -25,6 +25,7 @@ if str(ROS2_PKG_ROOT) not in sys.path:
 from ulvn_ros2.flownav_planner_node import UlvnFlowNavPlannerNode  # noqa: E402
 from ulvn_ros2.image_utils import make_thumbnail_pil, pil_to_ros_image, ros_image_to_pil  # noqa: E402
 from ulvn_ros2.local_planner_node import UlvnLocalPlannerNode  # noqa: E402
+from ulvn_ros2.logonav_planner_node import UlvnLoGoNavPlannerNode  # noqa: E402
 from ulvn_ros2.pd_controller_node import UlvnPDControllerNode  # noqa: E402
 from ulvn_ros2.planner_node import UlvnPlannerNode  # noqa: E402
 
@@ -730,3 +731,224 @@ def test_end_to_end_three_node_navigation_pipeline(tmp_path: Path, monkeypatch) 
         planner.destroy_node()
     finally:
         rclpy.shutdown()
+
+
+class _StubLoGoNavRuntime:
+    """Deterministic stub LoGoNav runtime verifying TF2-transformed base_link goal coordinates."""
+
+    def __init__(self) -> None:
+        self.model_type = "logonav"
+        self.goal_type = "point"
+        self.model_name = "logonav_stub"
+        self.context_size = 5
+        self.len_traj_pred = 8
+        self.image_size = (96, 96)
+        self.normalize = True
+        self.active_provider = "StubCPU"
+        self.last_goal_xy: tuple[float, float] | None = None
+        self.last_goal_yaw: float | None = None
+
+    def predict(self, obs_images, goal_image=None, *, goal_xy_m=None, goal_yaw_rad=None, **kwargs):
+        import math
+        from ulvn_core.local_planner_runtime import LocalPlannerPrediction
+
+        del goal_image, kwargs
+        assert len(obs_images) == self.context_size + 1
+        assert goal_xy_m is not None
+        gx, gy = float(goal_xy_m[0]), float(goal_xy_m[1])
+        self.last_goal_xy = (gx, gy)
+        self.last_goal_yaw = goal_yaw_rad
+        dist = math.hypot(gx, gy)
+        yaw = float(goal_yaw_rad) if goal_yaw_rad is not None else math.atan2(gy, gx)
+        raw = np.zeros((1, self.len_traj_pred, 4), dtype=np.float32)
+        for k in range(self.len_traj_pred):
+            frac = (k + 1) / float(self.len_traj_pred)
+            raw[0, k, 0] = gx * frac * 4.0
+            raw[0, k, 1] = gy * frac * 4.0
+            raw[0, k, 2] = math.cos(yaw)
+            raw[0, k, 3] = math.sin(yaw)
+        return LocalPlannerPrediction(actions=raw[:, :, :2].copy(), distance=dist, raw_actions=raw)
+
+
+def test_logonav_planner_node_tf2_pointstamped_and_pd_controller(monkeypatch) -> None:
+    """Verify PointStamped TF2 odom->base_link conversion, 4D waypoints, and PD controller /cmd_vel."""
+    import math
+    from geometry_msgs.msg import PointStamped, TransformStamped, Twist
+    from std_msgs.msg import Float32, Float32MultiArray
+
+    monkeypatch.setenv("ULVN_GOAL_POINT_TOPIC", "/test_goal_point")
+    monkeypatch.setenv("ULVN_BASE_FRAME_ID", "base_link")
+    monkeypatch.setenv("ULVN_CMD_VEL_TOPIC", "/cmd_vel_logonav")
+    monkeypatch.delenv("ULVN_TRT_FP16", raising=False)
+
+    stub = _StubLoGoNavRuntime()
+
+    rclpy.init()
+    try:
+        with patch("ulvn_ros2.logonav_planner_node.load_local_planner_runtime", return_value=stub):
+            logonav_node = UlvnLoGoNavPlannerNode()
+        pd_node = UlvnPDControllerNode()
+        assert logonav_node.get_parameter("trt_fp16").value is False
+
+        waypoints = []
+        dists = []
+        twists = []
+        sub_node = rclpy.create_node("test_logonav_tf_sub")
+        sub_node.create_subscription(Float32MultiArray, "/ulvn/waypoint", lambda m: waypoints.append(list(m.data)), 10)
+        sub_node.create_subscription(Float32, "/ulvn/predicted_distance", lambda m: dists.append(float(m.data)), 10)
+        sub_node.create_subscription(
+            Twist,
+            "/cmd_vel_logonav",
+            lambda m: twists.append((float(m.linear.x), float(m.angular.z))),
+            10,
+        )
+
+        def spin_all(n: int = 8) -> None:
+            for _ in range(n):
+                rclpy.spin_once(logonav_node, timeout_sec=0.01)
+                rclpy.spin_once(pd_node, timeout_sec=0.01)
+                rclpy.spin_once(sub_node, timeout_sec=0.01)
+
+        spin_all(6)
+        stamp = sub_node.get_clock().now().to_msg()
+
+        # Inject TF transform T_{base_link <- odom}: +90 deg CCW around Z + translation (1.0, 2.0, 0.0)
+        # An odom point (3.0, 0.0, 0.0) rotates to (0.0, 3.0, 0.0) + (1.0, 2.0, 0.0) = (1.0, 5.0, 0.0) in base_link!
+        tf_msg = TransformStamped()
+        tf_msg.header.stamp = stamp
+        tf_msg.header.frame_id = "base_link"
+        tf_msg.child_frame_id = "odom"
+        tf_msg.transform.translation.x = 1.0
+        tf_msg.transform.translation.y = 2.0
+        tf_msg.transform.rotation.z = math.sin(math.pi / 4.0)
+        tf_msg.transform.rotation.w = math.cos(math.pi / 4.0)
+        logonav_node.tf_buffer.set_transform(tf_msg, "test_authority")
+
+        pt_msg = PointStamped()
+        pt_msg.header.stamp = stamp
+        pt_msg.header.frame_id = "odom"
+        pt_msg.point.x = 3.0
+        pt_msg.point.y = 0.0
+        logonav_node._on_goal_point(pt_msg)
+
+        # Feed context_size + 1 = 6 camera frames
+        for _ in range(6):
+            logonav_node._on_image(pil_to_ros_image(Image.new("RGB", (160, 120), (40, 80, 120)), stamp))
+            logonav_node._on_timer()
+            spin_all(4)
+
+        pd_node._on_timer()
+        spin_all(8)
+
+        assert stub.last_goal_xy is not None
+        assert stub.last_goal_xy[0] == pytest.approx(1.0, abs=1e-4)
+        assert stub.last_goal_xy[1] == pytest.approx(5.0, abs=1e-4)
+        assert len(waypoints) >= 1
+        assert len(waypoints[-1]) == 4  # 4D [dx_m, dy_m, hx, hy]
+        assert dists[-1] == pytest.approx(math.hypot(1.0, 5.0), rel=1e-4)
+        assert any(v > 0.0 and w > 0.0 for v, w in twists), f"Expected left-turning forward Twist, got {twists}"
+
+        # Missing TF frame -> safely publishes zero 4D waypoint [0.0, 0.0, 1.0, 0.0] without crashing
+        bad_pt = PointStamped()
+        bad_pt.header.stamp = stamp
+        bad_pt.header.frame_id = "unknown_world_frame"
+        bad_pt.point.x = 5.0
+        logonav_node._on_goal_point(bad_pt)
+        prev_wp_count = len(waypoints)
+        logonav_node._on_image(pil_to_ros_image(Image.new("RGB", (160, 120), (40, 80, 120)), stamp))
+        logonav_node._on_timer()
+        spin_all(8)
+        assert len(waypoints) > prev_wp_count
+        assert waypoints[-1] == [0.0, 0.0, 1.0, 0.0]
+
+        sub_node.destroy_node()
+        pd_node.destroy_node()
+        logonav_node.destroy_node()
+    finally:
+        rclpy.shutdown()
+
+
+def test_logonav_planner_node_real_tensorrt_and_pytorch_parity_in_pixi(monkeypatch) -> None:
+    """Run real UlvnLoGoNavPlannerNode in BOTH TensorRT FP32 and PyTorch FP32 modes and verify waypoint parity."""
+    from geometry_msgs.msg import PointStamped, TransformStamped
+    from std_msgs.msg import Float32MultiArray
+
+    repo_root = Path(__file__).resolve().parents[1]
+    manifest = repo_root / "models" / "logonav_original.onnx.json"
+    ckpt = repo_root / "checkpoints" / "original" / "logonav.pth"
+    if not manifest.is_file() or not ckpt.is_file():
+        pytest.skip("logonav_original ONNX manifest or PyTorch checkpoint not present")
+
+    import onnxruntime as ort
+    from ulvn_core.vpr_runtime import prepare_ort_cuda_trt_env
+
+    prepare_ort_cuda_trt_env()
+    if "TensorrtExecutionProvider" not in ort.get_available_providers():
+        pytest.skip("TensorrtExecutionProvider not available")
+
+    rng = np.random.default_rng(77)
+    frames = [
+        Image.fromarray(rng.integers(0, 255, size=(120, 160, 3), dtype=np.uint8), mode="RGB")
+        for _ in range(6)
+    ]
+
+    outputs_by_backend: dict[str, list[float]] = {}
+    for backend in ("tensorrt", "pytorch"):
+        monkeypatch.setenv("ULVN_MODELS_DIR", str(repo_root / "models"))
+        monkeypatch.setenv("ULVN_CHECKPOINTS_DIR", str(repo_root / "checkpoints"))
+        monkeypatch.setenv("ULVN_TRT_CACHE_DIR", str(repo_root / "cache" / "trt"))
+        monkeypatch.setenv("ULVN_INFERENCE_BACKEND", backend)
+        monkeypatch.setenv("ULVN_BASE_FRAME_ID", "base_link")
+
+        rclpy.init()
+        try:
+            node = UlvnLoGoNavPlannerNode()
+            if backend == "tensorrt":
+                assert node.runtime.active_provider == "TensorrtExecutionProvider"
+            else:
+                assert node.runtime.active_provider.startswith("PyTorch")
+
+            wps = []
+            sub = rclpy.create_node(f"test_logonav_real_{backend}")
+            sub.create_subscription(Float32MultiArray, "/ulvn/waypoint", lambda m: wps.append(list(m.data)), 10)
+
+            for _ in range(5):
+                rclpy.spin_once(node, timeout_sec=0.02)
+                rclpy.spin_once(sub, timeout_sec=0.02)
+
+            stamp = sub.get_clock().now().to_msg()
+            tf_msg = TransformStamped()
+            tf_msg.header.stamp = stamp
+            tf_msg.header.frame_id = "base_link"
+            tf_msg.child_frame_id = "odom"
+            tf_msg.transform.translation.x = -1.0
+            tf_msg.transform.rotation.w = 1.0
+            node.tf_buffer.set_transform(tf_msg, "test_authority")
+
+            pt = PointStamped()
+            pt.header.stamp = stamp
+            pt.header.frame_id = "odom"
+            pt.point.x = 5.0
+            pt.point.y = 1.5
+            node._on_goal_point(pt)
+
+            for im in frames:
+                node._on_image(pil_to_ros_image(im, stamp))
+                node._on_timer()
+
+            for _ in range(20):
+                rclpy.spin_once(sub, timeout_sec=0.03)
+                if wps:
+                    break
+
+            assert len(wps) >= 1
+            assert len(wps[-1]) == 4
+            outputs_by_backend[backend] = wps[-1]
+
+            sub.destroy_node()
+            node.destroy_node()
+        finally:
+            rclpy.shutdown()
+
+    diff = np.max(np.abs(np.asarray(outputs_by_backend["tensorrt"]) - np.asarray(outputs_by_backend["pytorch"])))
+    assert diff < 1e-3, f"LoGoNav TensorRT vs PyTorch ROS 2 waypoint diff too large: {diff} ({outputs_by_backend})"

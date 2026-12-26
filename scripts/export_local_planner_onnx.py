@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export ViNT, NoMaD, and FlowNav local planner checkpoints to ONNX + sidecar JSON and verify on TensorRT."""
+"""Export ViNT, NoMaD, FlowNav, and LoGoNav local planner checkpoints to ONNX + sidecar JSON and verify on TensorRT."""
 
 from __future__ import annotations
 
@@ -25,10 +25,17 @@ if str(REPO_ROOT) not in sys.path:
 from inference_utils.vint_nomad import (
     ACTION_STATS,
     InferenceFlowNavTrainer,
+    InferenceLoGoNavTrainer,
     InferenceNoMaDTrainer,
     InferenceViNTTrainer,
 )
-from ulvn_core.local_planner_runtime import OnnxFlowNavRuntime, OnnxNoMaDRuntime, OnnxViNTRuntime
+from ulvn_core.local_planner_runtime import (
+    OnnxFlowNavRuntime,
+    OnnxLoGoNavRuntime,
+    OnnxNoMaDRuntime,
+    OnnxViNTRuntime,
+    format_logonav_goal_pose,
+)
 
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
@@ -89,6 +96,18 @@ class OnnxFriendlyViNT(nn.Module):
         else:
             action_pred = xy
         return dist_pred, action_pred
+
+
+class OnnxFriendlyLoGoNav(nn.Module):
+    """Wraps pretrained LoGoNav (IL_gps) without altering weights/math for clean ONNX & TensorRT export."""
+
+    def __init__(self, logonav_model: nn.Module) -> None:
+        super().__init__()
+        _disable_memory_efficient_swish(logonav_model)
+        self.logonav = logonav_model
+
+    def forward(self, obs_img: torch.Tensor, goal_pose: torch.Tensor) -> torch.Tensor:
+        return self.logonav(obs_img, goal_pose)
 
 
 class OnnxFriendlyNoMaDVision(nn.Module):
@@ -692,6 +711,95 @@ def export_flownav_onnx(
     return manifest_path
 
 
+def export_logonav_onnx(
+    *,
+    checkpoint_path: Path,
+    config_path: Path,
+    output_dir: Path,
+    model_name: str = "logonav_original",
+    opset: int = 17,
+    verify_images: Optional[Sequence[Path]] = None,
+    verify_trt: bool = True,
+    verify_trt_fp16: bool = False,
+) -> Path:
+    import onnx
+
+    config = _load_yaml(config_path)
+    config["device"] = torch.device("cpu")
+    trainer = InferenceLoGoNavTrainer(config=config, checkpoint_path=str(checkpoint_path))
+    if trainer.checkpoint_missing_keys or trainer.checkpoint_unexpected_keys:
+        raise RuntimeError(
+            f"LoGoNav checkpoint key mismatch: missing={trainer.checkpoint_missing_keys}, "
+            f"unexpected={trainer.checkpoint_unexpected_keys}"
+        )
+
+    export_mod = OnnxFriendlyLoGoNav(trainer.model).eval()
+    w, h = int(config["image_size"][0]), int(config["image_size"][1])
+    ctx = int(config["context_size"])
+    obs_dummy = torch.randn(1, 3 * (ctx + 1), h, w, dtype=torch.float32)
+    goal_dummy = torch.tensor([[12.0, 4.0, 0.9486833, 0.31622776]], dtype=torch.float32)
+
+    # Sanity check wrapper matches original LoGoNav model before ONNX export
+    with torch.no_grad():
+        a_orig = trainer.model(obs_dummy, goal_dummy)
+        a_wrap = export_mod(obs_dummy, goal_dummy)
+        max_a = float((a_orig - a_wrap).abs().max())
+        if max_a > 1e-5:
+            raise AssertionError(f"LoGoNav wrapper mismatch before export: action={max_a}")
+
+    output_dir = Path(output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    onnx_path = output_dir / f"{model_name}.onnx"
+
+    torch.onnx.export(
+        export_mod,
+        (obs_dummy, goal_dummy),
+        str(onnx_path),
+        export_params=True,
+        opset_version=opset,
+        do_constant_folding=True,
+        input_names=["obs_img", "goal_pose"],
+        output_names=["action_pred"],
+        dynamo=False,
+    )
+    onnx.checker.check_model(onnx.load(str(onnx_path)))
+
+    manifest_path = Path(f"{onnx_path}.json")
+    manifest = {
+        "model_type": "logonav",
+        "goal_type": "point",
+        "model_name": model_name,
+        "variant": "original" if model_name.endswith("_original") else "ulvn",
+        "image_size": [w, h],
+        "context_size": ctx,
+        "len_traj_pred": int(config["len_traj_pred"]),
+        "learn_angle": bool(config.get("learn_angle", True)),
+        "normalize": bool(config.get("normalize", True)),
+        "frame_rate": float(config.get("frame_rate", 4)),
+        "metric_waypoint_spacing": float(config.get("metric_waypoint_spacing", 0.25)),
+        "goal_max_dist_m": float(config.get("goal_max_dist_m", 30.0)),
+        "goal_heading_mode": str(config.get("goal_heading_mode", "bearing")),
+        "mean": IMAGENET_MEAN,
+        "std": IMAGENET_STD,
+        "opset": opset,
+        "onnx_files": {"model": onnx_path.name},
+        "sha256": {"model": _sha256_file(onnx_path)},
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"[Export] Saved LoGoNav ONNX: {onnx_path} + {manifest_path}")
+
+    if verify_images is not None:
+        verify_logonav_export(
+            trainer=trainer,
+            manifest_path=manifest_path,
+            image_paths=list(verify_images),
+            verify_trt=verify_trt,
+            verify_trt_fp16=verify_trt_fp16,
+        )
+
+    return manifest_path
+
+
 def _load_pil_sequence(image_paths: Sequence[Path], count: int) -> Tuple[List[Image.Image], Image.Image]:
     if image_paths and len(image_paths) >= count + 1:
         imgs = [Image.open(p).convert("RGB") for p in image_paths[: count + 1]]
@@ -1086,6 +1194,96 @@ def verify_flownav_export(
     return results
 
 
+def verify_logonav_export(
+    *,
+    trainer: InferenceLoGoNavTrainer,
+    manifest_path: Path,
+    image_paths: Sequence[Path],
+    verify_trt: bool = True,
+    verify_trt_fp16: bool = False,
+    strict_fp16: bool = False,
+    trt_cache_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    obs_imgs, _unused_goal_img = _load_pil_sequence(image_paths, trainer.config["context_size"] + 1)
+    obs_t = trainer.prepare_inputs(obs_imgs)
+    obs_np = obs_t.cpu().numpy().astype(np.float32)
+
+    test_goals_xy = [(5.0, 0.0), (3.0, 2.5), (1.0, -3.0)]
+    pt_outputs: List[Tuple[np.ndarray, float, np.ndarray]] = []
+    with torch.no_grad():
+        for gx, gy in test_goals_xy:
+            gp_np, dist_m = format_logonav_goal_pose(
+                (gx, gy),
+                goal_heading_mode=trainer.goal_heading_mode,
+                metric_waypoint_spacing=trainer.metric_waypoint_spacing,
+                goal_max_dist_m=trainer.goal_max_dist_m,
+            )
+            gp_t = torch.from_numpy(gp_np).to(trainer.device)
+            pt_act = trainer.model(obs_t, gp_t).cpu().numpy().astype(np.float32)
+            pt_outputs.append((gp_np, dist_m, pt_act))
+
+    results: Dict[str, Any] = {}
+    backends = [("cuda" if torch.cuda.is_available() else "cpu", False, "ort_fp32")]
+    if verify_trt and torch.cuda.is_available():
+        backends.append(("tensorrt", False, "trt_fp32"))
+        if verify_trt_fp16:
+            backends.append(("tensorrt", True, "trt_fp16"))
+
+    for backend, fp16, label in backends:
+        rt = OnnxLoGoNavRuntime(
+            manifest_path,
+            backend=backend,
+            fp16=fp16,
+            trt_cache_dir=trt_cache_dir,
+            warmup=True,
+        )
+        max_act_err = 0.0
+        max_xy_err = 0.0
+        max_dist_err = 0.0
+        for (gx, gy), (_gp_np, dist_m, pt_act) in zip(test_goals_xy, pt_outputs):
+            pred = rt.predict_point_goal(obs_imgs, (gx, gy))
+            max_act_err = max(max_act_err, float(np.max(np.abs(pred.raw_actions - pt_act))))
+            max_xy_err = max(max_xy_err, float(np.max(np.abs(pred.actions - pt_act[:, :, :2]))))
+            max_dist_err = max(max_dist_err, abs(pred.distance - dist_m))
+
+        gp0 = pt_outputs[0][0]
+        t0 = time.perf_counter()
+        iters = 20
+        for _ in range(iters):
+            rt.predict_tensors(obs_np, gp0)
+        ms = (time.perf_counter() - t0) * 1000.0 / iters
+
+        results[label] = {
+            "provider": rt.active_provider,
+            "latency_ms": ms,
+            "max_action_err": max_act_err,
+            "max_xy_err": max_xy_err,
+            "dist_err": max_dist_err,
+        }
+        print(
+            f"[Verify LoGoNav {label}] provider={rt.active_provider} | {ms:.2f}ms/infer | "
+            f"max_xy_err={max_xy_err:.6f} | max_action_err={max_act_err:.6f} | dist_err={max_dist_err:.6f}"
+        )
+
+    # 8-step cumulative waypoints reach ~10 normalized units; Ampere GPU TF32 vs CPU IEEE FP32
+    # differs by ~2e-3 (~0.15 mm metric), matching NoMaD/FlowNav FP32 tolerance.
+    assert results["ort_fp32"]["max_action_err"] < 5e-3, results["ort_fp32"]
+    if "trt_fp32" in results:
+        assert results["trt_fp32"]["max_action_err"] < 5e-3, results["trt_fp32"]
+    if "trt_fp16" in results:
+        fp16_ok = results["trt_fp16"]["max_action_err"] < 2e-2
+        results["trt_fp16"]["accuracy_ok"] = fp16_ok
+        if not fp16_ok:
+            msg = (
+                f"[WARN] LoGoNav TensorRT FP16 error ({results['trt_fp16']['max_action_err']:.6f}) exceeds 0.02 "
+                "on this GPU; keep trt_fp16=false (TensorRT FP32 passed cleanly)."
+            )
+            if strict_fp16:
+                raise AssertionError(msg)
+            print(msg)
+    return results
+
+
 DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     "vint_ulvn": {
         "arch": "vint",
@@ -1112,21 +1310,34 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "ckpt": REPO_ROOT / "checkpoints" / "original" / "flownav.pth",
         "config": REPO_ROOT / "config" / "model_configs" / "flownav_original.yaml",
     },
+    "logonav_original": {
+        "arch": "logonav",
+        "ckpt": REPO_ROOT / "checkpoints" / "original" / "logonav.pth",
+        "config": REPO_ROOT / "config" / "model_configs" / "logonav_original.yaml",
+    },
 }
 
 MODEL_GROUPS: Dict[str, List[str]] = {
-    "all": ["vint_ulvn", "nomad_ulvn", "vint_original", "nomad_original", "flownav_original"],
+    "all": [
+        "vint_ulvn",
+        "nomad_ulvn",
+        "vint_original",
+        "nomad_original",
+        "flownav_original",
+        "logonav_original",
+    ],
     "ulvn": ["vint_ulvn", "nomad_ulvn"],
-    "original": ["vint_original", "nomad_original", "flownav_original"],
+    "original": ["vint_original", "nomad_original", "flownav_original", "logonav_original"],
     "vint": ["vint_ulvn", "vint_original"],
     "nomad": ["nomad_ulvn", "nomad_original"],
     "flownav": ["flownav_original"],
+    "logonav": ["logonav_original"],
 }
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Export ULVN-retrained and original ViNT/NoMaD/FlowNav checkpoints to ONNX + TensorRT verification."
+        description="Export ULVN-retrained and original ViNT/NoMaD/FlowNav/LoGoNav checkpoints to ONNX + TensorRT verification."
     )
     parser.add_argument(
         "--model",
@@ -1138,13 +1349,15 @@ def build_parser() -> argparse.ArgumentParser:
             "vint",
             "nomad",
             "flownav",
+            "logonav",
             "vint_ulvn",
             "nomad_ulvn",
             "vint_original",
             "nomad_original",
             "flownav_original",
+            "logonav_original",
         ],
-        help="Model or group to export (default: all 5 checkpoints).",
+        help="Model or group to export (default: all 6 checkpoints).",
     )
     parser.add_argument("--vint-ulvn-ckpt", default=str(DEFAULT_MODEL_SPECS["vint_ulvn"]["ckpt"]))
     parser.add_argument("--vint-ulvn-config", default=str(DEFAULT_MODEL_SPECS["vint_ulvn"]["config"]))
@@ -1156,6 +1369,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--nomad-original-config", default=str(DEFAULT_MODEL_SPECS["nomad_original"]["config"]))
     parser.add_argument("--flownav-original-ckpt", default=str(DEFAULT_MODEL_SPECS["flownav_original"]["ckpt"]))
     parser.add_argument("--flownav-original-config", default=str(DEFAULT_MODEL_SPECS["flownav_original"]["config"]))
+    parser.add_argument("--logonav-original-ckpt", default=str(DEFAULT_MODEL_SPECS["logonav_original"]["ckpt"]))
+    parser.add_argument("--logonav-original-config", default=str(DEFAULT_MODEL_SPECS["logonav_original"]["config"]))
     parser.add_argument("--output-dir", default=str(REPO_ROOT / "models"))
     parser.add_argument("--opset", type=int, default=17)
     parser.add_argument("--verify-dir", default=None, help="Directory of real frames for verification.")
@@ -1192,6 +1407,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "vint_original": ("vint", Path(args.vint_original_ckpt), Path(args.vint_original_config)),
         "nomad_original": ("nomad", Path(args.nomad_original_ckpt), Path(args.nomad_original_config)),
         "flownav_original": ("flownav", Path(args.flownav_original_ckpt), Path(args.flownav_original_config)),
+        "logonav_original": ("logonav", Path(args.logonav_original_ckpt), Path(args.logonav_original_config)),
     }
 
     targets = MODEL_GROUPS.get(args.model, [args.model])
@@ -1227,8 +1443,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 verify_trt=not args.skip_trt_verify,
                 verify_trt_fp16=args.verify_fp16,
             )
-        else:
+        elif arch == "flownav":
             export_flownav_onnx(
+                checkpoint_path=ckpt_path,
+                config_path=cfg_path,
+                output_dir=out_dir,
+                model_name=model_name,
+                opset=args.opset,
+                verify_images=verify_imgs,
+                verify_trt=not args.skip_trt_verify,
+                verify_trt_fp16=args.verify_fp16,
+            )
+        else:
+            export_logonav_onnx(
                 checkpoint_path=ckpt_path,
                 config_path=cfg_path,
                 output_dir=out_dir,

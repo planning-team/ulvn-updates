@@ -11,8 +11,10 @@ import yaml
 from ulvn_core.local_planner_runtime import (
     NumpyDiffusionScheduler,
     OnnxFlowNavRuntime,
+    OnnxLoGoNavRuntime,
     OnnxNoMaDRuntime,
     PytorchLocalPlannerRuntime,
+    format_logonav_goal_pose,
     load_local_planner_runtime,
 )
 
@@ -278,12 +280,77 @@ def test_flownav_onnx_and_trt_accuracy_and_dynamic_samples() -> None:
         assert np.all(np.isfinite(pred.actions))
 
 
+def test_format_logonav_goal_pose_clamping_and_heading_modes() -> None:
+    import math
+
+    # 1. Standard bearing mode: (3.0, 4.0) m -> dist = 5.0 m, normalized = (12.0, 16.0), cos=0.6, sin=0.8
+    pose_b, dist_b = format_logonav_goal_pose((3.0, 4.0), goal_heading_mode="bearing")
+    assert dist_b == pytest.approx(5.0)
+    assert pose_b.shape == (1, 4)
+    assert np.allclose(pose_b[0], [12.0, 16.0, 0.6, 0.8], atol=1e-6)
+
+    # 2. Zero heading mode: (3.0, 4.0) m -> cos=1.0, sin=0.0
+    pose_z, _ = format_logonav_goal_pose((3.0, 4.0), goal_heading_mode="zero")
+    assert np.allclose(pose_z[0], [12.0, 16.0, 1.0, 0.0], atol=1e-6)
+
+    # 3. Explicit yaw override (PoseStamped)
+    pose_yaw, _ = format_logonav_goal_pose((2.0, 0.0), goal_yaw_rad=math.pi / 2.0)
+    assert np.allclose(pose_yaw[0], [8.0, 0.0, 0.0, 1.0], atol=1e-6)
+
+    # 4. Radial clamping at 30.0 m preserves unclipped Euclidean distance & bearing
+    pose_far, dist_far = format_logonav_goal_pose((60.0, 80.0), goal_max_dist_m=30.0)
+    assert dist_far == pytest.approx(100.0)
+    # Clamped to (18.0, 24.0) m -> / 0.25 = (72.0, 96.0)
+    assert np.allclose(pose_far[0], [72.0, 96.0, 0.6, 0.8], atol=1e-5)
+
+    # 5. Zero distance point is finite and safe
+    pose_zero, dist_zero = format_logonav_goal_pose((0.0, 0.0), goal_heading_mode="bearing")
+    assert dist_zero == 0.0
+    assert np.allclose(pose_zero[0], [0.0, 0.0, 1.0, 0.0], atol=1e-6)
+
+
+def test_logonav_onnx_and_trt_accuracy() -> None:
+    import torch
+    from inference_utils.vint_nomad import InferenceLoGoNavTrainer
+    from scripts.export_local_planner_onnx import verify_logonav_export
+
+    manifest_path = REPO_ROOT / "models" / "logonav_original.onnx.json"
+    ckpt_path = REPO_ROOT / "checkpoints" / "original" / "logonav.pth"
+    cfg_path = REPO_ROOT / "config" / "model_configs" / "logonav_original.yaml"
+    if not manifest_path.is_file() or not ckpt_path.is_file():
+        pytest.skip("logonav_original manifest or checkpoint not present")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA GPU required for TensorRT verification")
+
+    cfg = yaml.safe_load(cfg_path.read_text())
+    cfg["device"] = torch.device("cpu")
+    trainer = InferenceLoGoNavTrainer(cfg, str(ckpt_path))
+    assert not trainer.checkpoint_missing_keys
+    assert not trainer.checkpoint_unexpected_keys
+
+    is_ampere_plus = torch.cuda.get_device_capability()[0] >= 8
+    imgs = sorted(TEST_SEQ_DIR.glob("*.jpg"))[:12] if TEST_SEQ_DIR.is_dir() else []
+    res = verify_logonav_export(
+        trainer=trainer,
+        manifest_path=manifest_path,
+        image_paths=imgs,
+        verify_trt=True,
+        verify_trt_fp16=is_ampere_plus,
+        strict_fp16=is_ampere_plus,
+        trt_cache_dir=REPO_ROOT / "cache" / "trt",
+    )
+    assert res["trt_fp32"]["provider"] == "TensorrtExecutionProvider"
+    if is_ampere_plus:
+        assert res["trt_fp16"]["provider"] == "TensorrtExecutionProvider"
+
+
 @pytest.mark.parametrize(
     ("alias_or_name", "expected_name", "expected_type", "ckpt_rel"),
     [
         ("vint", "vint_original", "vint", "checkpoints/original/vint.pth"),
         ("nomad", "nomad_original", "nomad", "checkpoints/original/nomad.pth"),
         ("flownav", "flownav_original", "flownav", "checkpoints/original/flownav.pth"),
+        ("logonav", "logonav_original", "logonav", "checkpoints/original/logonav.pth"),
     ],
 )
 def test_pytorch_local_planner_runtime_vint_nomad_flownav(
@@ -311,8 +378,12 @@ def test_pytorch_local_planner_runtime_vint_nomad_flownav(
     assert rt.active_provider.startswith("PyTorch")
 
     imgs = [Image.new("RGB", (160, 120), (30 * i, 60, 90)) for i in range(rt.context_size + 2)]
-    pred = rt.predict(imgs[: rt.context_size + 1], imgs[-1], num_samples=4)
-    expected_batch = 1 if expected_type == "vint" else 4
+    if expected_type == "logonav":
+        pred = rt.predict(imgs[: rt.context_size + 1], goal_xy_m=(4.0, 1.5))
+        assert pred.raw_actions.shape == (1, rt.len_traj_pred, 4)
+    else:
+        pred = rt.predict(imgs[: rt.context_size + 1], imgs[-1], num_samples=4)
+    expected_batch = 1 if expected_type in ("vint", "logonav") else 4
     assert pred.actions.shape == (expected_batch, rt.len_traj_pred, 2)
     assert np.all(np.isfinite(pred.actions))
     assert np.isfinite(pred.distance)
@@ -330,3 +401,8 @@ def test_short_aliases_resolve_to_original_models() -> None:
         rt_f = load_local_planner_runtime("flownav", models_dir=models_dir, backend="cpu", warmup=False)
         assert rt_f.model_name == "flownav_original"
         assert rt_f.model_type == "flownav"
+    if (models_dir / "logonav_original.onnx.json").is_file():
+        rt_l = load_local_planner_runtime("logonav", models_dir=models_dir, backend="cpu", warmup=False)
+        assert isinstance(rt_l, OnnxLoGoNavRuntime)
+        assert rt_l.model_name == "logonav_original"
+        assert rt_l.model_type == "logonav"

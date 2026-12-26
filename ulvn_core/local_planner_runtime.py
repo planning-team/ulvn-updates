@@ -1,4 +1,4 @@
-"""Local planner runtime for ViNT, NoMaD, and FlowNav (ONNX Runtime / TensorRT & lazy vanilla PyTorch).
+"""Local planner runtime for ViNT, NoMaD, FlowNav, and LoGoNav (ONNX Runtime / TensorRT & lazy vanilla PyTorch).
 
 Intentionally free of top-level PyTorch, diffusers, and ROS imports so ONNX/TensorRT
 inference runs inside lightweight environments without importing torch or diffusers.
@@ -238,6 +238,7 @@ MODEL_NAME_ALIASES: Dict[str, str] = {
     "nomad": "nomad_original",
     "vint": "vint_original",
     "flownav": "flownav_original",
+    "logonav": "logonav_original",
 }
 
 PYTORCH_MODEL_SPECS: Dict[str, Tuple[str, Tuple[str, ...], str]] = {
@@ -250,7 +251,82 @@ PYTORCH_MODEL_SPECS: Dict[str, Tuple[str, Tuple[str, ...], str]] = {
         ("original/flownav.pth", "original/flownav_weights.pth", "flownav.pth", "flownav_weights.pth"),
         "model_configs/flownav_original.yaml",
     ),
+    "logonav_original": (
+        "logonav",
+        ("original/logonav.pth", "logonav.pth"),
+        "model_configs/logonav_original.yaml",
+    ),
 }
+
+
+def format_logonav_goal_pose(
+    goal_xy_m: Sequence[float],
+    *,
+    goal_yaw_rad: Optional[float] = None,
+    goal_heading_mode: str = "bearing",
+    metric_waypoint_spacing: float = 0.25,
+    goal_max_dist_m: float = 30.0,
+) -> Tuple[np.ndarray, float]:
+    """Convert a metric goal in ``base_link`` meters (``+X`` forward, ``+Y`` left) into LoGoNav's 4D pose input.
+
+    Follows ``Learning-to-Drive-Anywhere-with-MBRA`` (``train_LogoNav`` & ``LogoNav_ros.py``):
+      1. Clamps ``(x, y)`` radially to ``goal_max_dist_m`` (``30.0 m`` default).
+      2. Divides ``(x, y)`` by ``metric_waypoint_spacing`` (``0.25 m`` default).
+      3. Appends ``(cos(psi), sin(psi))`` where ``psi`` is explicit ``goal_yaw_rad`` if provided,
+         ``atan2(y, x)`` when ``goal_heading_mode == 'bearing'`` (default for ``PointStamped``),
+         or ``0.0`` when ``goal_heading_mode == 'zero'``.
+
+    Returns:
+        ``(goal_pose_1x4_float32, unclipped_euclidean_distance_m)``
+    """
+
+    arr = np.asarray(goal_xy_m, dtype=np.float64).reshape(-1)
+    if arr.size < 2:
+        raise ValueError(f"Expected at least 2 goal coordinates [x_m, y_m], got {arr.size}")
+    if not np.all(np.isfinite(arr[:2])):
+        raise ValueError(f"Goal coordinates contain non-finite values: {arr[:2].tolist()}")
+    if metric_waypoint_spacing <= 0.0:
+        raise ValueError(f"metric_waypoint_spacing must be > 0, got {metric_waypoint_spacing}")
+
+    gx = float(arr[0])
+    gy = float(arr[1])
+    dist_m = math.hypot(gx, gy)
+
+    if goal_max_dist_m > 0.0 and dist_m > goal_max_dist_m:
+        scale = float(goal_max_dist_m) / dist_m
+        gx_clamped = gx * scale
+        gy_clamped = gy * scale
+    else:
+        gx_clamped = gx
+        gy_clamped = gy
+
+    if goal_yaw_rad is not None:
+        if not math.isfinite(float(goal_yaw_rad)):
+            raise ValueError(f"goal_yaw_rad must be finite, got {goal_yaw_rad}")
+        psi = float(goal_yaw_rad)
+    else:
+        mode = str(goal_heading_mode).strip().lower()
+        if mode == "bearing":
+            psi = math.atan2(gy, gx) if dist_m > 1e-6 else 0.0
+        elif mode == "zero":
+            psi = 0.0
+        else:
+            raise ValueError(
+                f"Unsupported goal_heading_mode={goal_heading_mode!r}; expected 'bearing' or 'zero'."
+            )
+
+    pose = np.asarray(
+        [
+            [
+                gx_clamped / float(metric_waypoint_spacing),
+                gy_clamped / float(metric_waypoint_spacing),
+                math.cos(psi),
+                math.sin(psi),
+            ]
+        ],
+        dtype=np.float32,
+    )
+    return pose, float(dist_m)
 
 
 def _resolve_manifest(path_or_name: Union[str, Path], models_dir: Optional[Union[str, Path]] = None) -> Tuple[Path, Dict[str, Any]]:
@@ -828,6 +904,166 @@ class OnnxFlowNavRuntime:
         )
 
 
+class OnnxLoGoNavRuntime:
+    """Pure NumPy + ONNX Runtime inference wrapper for LoGoNav (metric local-goal visual navigation)."""
+
+    model_type: str = "logonav"
+    goal_type: str = "point"
+
+    def __init__(
+        self,
+        manifest_or_onnx_path: Union[str, Path],
+        *,
+        backend: str = "auto",
+        device_id: int = 0,
+        fp16: bool = False,
+        trt_cache_dir: Optional[Union[str, Path]] = None,
+        goal_heading_mode: Optional[str] = None,
+        goal_max_dist_m: Optional[float] = None,
+        warmup: bool = True,
+    ) -> None:
+        manifest_path, sidecar = _resolve_manifest(manifest_or_onnx_path)
+        if sidecar.get("model_type") != "logonav":
+            raise ValueError(f"Expected model_type='logonav' in {manifest_path}, got {sidecar.get('model_type')!r}")
+
+        self.manifest_path = manifest_path
+        self.sidecar = sidecar
+        self.model_name = str(sidecar.get("model_name", "logonav_original"))
+        img_sz = sidecar.get("image_size", [96, 96])
+        self.image_size: Tuple[int, int] = (int(img_sz[0]), int(img_sz[1]))  # (W, H)
+        self.context_size: int = int(sidecar.get("context_size", 5))
+        self.len_traj_pred: int = int(sidecar.get("len_traj_pred", 8))
+        self.learn_angle: bool = bool(sidecar.get("learn_angle", True))
+        self.normalize: bool = bool(sidecar.get("normalize", True))
+        self.frame_rate: float = float(sidecar.get("frame_rate", 4.0))
+        self.metric_waypoint_spacing: float = float(sidecar.get("metric_waypoint_spacing", 0.25))
+        self.goal_max_dist_m: float = float(
+            goal_max_dist_m if goal_max_dist_m is not None else sidecar.get("goal_max_dist_m", 30.0)
+        )
+        self.goal_heading_mode: str = str(
+            goal_heading_mode or sidecar.get("goal_heading_mode", "bearing")
+        ).strip().lower()
+        self.mean = np.asarray(sidecar.get("mean", [0.485, 0.456, 0.406]), dtype=np.float32).reshape(1, 1, 3)
+        self.std = np.asarray(sidecar.get("std", [0.229, 0.224, 0.225]), dtype=np.float32).reshape(1, 1, 3)
+
+        onnx_rel = sidecar.get("onnx_files", {}).get("model")
+        if onnx_rel:
+            self.onnx_path = (manifest_path.parent / onnx_rel).resolve()
+        else:
+            self.onnx_path = Path(str(manifest_path).removesuffix(".json")).resolve()
+
+        cache_dir = Path(
+            trt_cache_dir or os.environ.get("ULVN_TRT_CACHE_DIR", "") or (Path.cwd() / "cache" / "trt")
+        ).resolve()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        self.trt_cache_dir = cache_dir
+
+        self.session, self.active_provider = _create_ort_session(
+            self.onnx_path,
+            backend=backend,
+            device_id=device_id,
+            fp16=fp16,
+            trt_cache_dir=cache_dir,
+        )
+
+        if warmup:
+            w, h = self.image_size
+            obs_dummy = np.zeros((1, 3 * (self.context_size + 1), h, w), dtype=np.float32)
+            goal_dummy = np.asarray([[4.0, 0.0, 1.0, 0.0]], dtype=np.float32)
+            self.session.run(
+                ["action_pred"],
+                {"obs_img": obs_dummy, "goal_pose": goal_dummy},
+            )
+
+    def format_goal_pose(
+        self,
+        goal_xy_m: Sequence[float],
+        *,
+        goal_yaw_rad: Optional[float] = None,
+        goal_heading_mode: Optional[str] = None,
+    ) -> Tuple[np.ndarray, float]:
+        return format_logonav_goal_pose(
+            goal_xy_m,
+            goal_yaw_rad=goal_yaw_rad,
+            goal_heading_mode=goal_heading_mode or self.goal_heading_mode,
+            metric_waypoint_spacing=self.metric_waypoint_spacing,
+            goal_max_dist_m=self.goal_max_dist_m,
+        )
+
+    def predict_tensors(
+        self,
+        obs_tensor: np.ndarray,
+        goal_pose_tensor: np.ndarray,
+        *,
+        euclidean_dist_m: Optional[float] = None,
+    ) -> LocalPlannerPrediction:
+        gp = np.ascontiguousarray(goal_pose_tensor, dtype=np.float32).reshape(-1, 4)
+        action_pred = self.session.run(
+            ["action_pred"],
+            {
+                "obs_img": np.ascontiguousarray(obs_tensor, dtype=np.float32),
+                "goal_pose": gp,
+            },
+        )[0]
+        raw_actions = np.asarray(action_pred, dtype=np.float32)
+        actions = raw_actions[:, :, :2].copy() if self.learn_angle else raw_actions.copy()
+        if euclidean_dist_m is None:
+            dist = float(math.hypot(float(gp[0, 0]), float(gp[0, 1])) * self.metric_waypoint_spacing)
+        else:
+            dist = float(euclidean_dist_m)
+        return LocalPlannerPrediction(actions=actions, distance=dist, raw_actions=raw_actions)
+
+    def predict_point_goal(
+        self,
+        obs_images: Sequence[Image.Image],
+        goal_xy_m: Sequence[float],
+        *,
+        goal_yaw_rad: Optional[float] = None,
+        goal_heading_mode: Optional[str] = None,
+    ) -> LocalPlannerPrediction:
+        expected = self.context_size + 1
+        if len(obs_images) != expected:
+            raise ValueError(f"LoGoNav expects {expected} context images, got {len(obs_images)}")
+        obs_tensor = _preprocess_pil_stack(obs_images, self.image_size, self.mean, self.std)
+        goal_pose, dist_m = self.format_goal_pose(
+            goal_xy_m,
+            goal_yaw_rad=goal_yaw_rad,
+            goal_heading_mode=goal_heading_mode,
+        )
+        return self.predict_tensors(obs_tensor, goal_pose, euclidean_dist_m=dist_m)
+
+    def predict(
+        self,
+        obs_images: Sequence[Image.Image],
+        goal_image: Optional[Image.Image] = None,
+        *,
+        goal_xy_m: Optional[Sequence[float]] = None,
+        goal_yaw_rad: Optional[float] = None,
+        goal_pose: Optional[Union[Sequence[float], np.ndarray]] = None,
+        goal_heading_mode: Optional[str] = None,
+        num_samples: int = 1,
+        rng: Optional[np.random.Generator] = None,
+    ) -> LocalPlannerPrediction:
+        del goal_image, num_samples, rng
+        if goal_pose is not None:
+            expected = self.context_size + 1
+            if len(obs_images) != expected:
+                raise ValueError(f"LoGoNav expects {expected} context images, got {len(obs_images)}")
+            obs_tensor = _preprocess_pil_stack(obs_images, self.image_size, self.mean, self.std)
+            gp_arr = np.asarray(goal_pose, dtype=np.float32).reshape(1, 4)
+            return self.predict_tensors(obs_tensor, gp_arr)
+        if goal_xy_m is None:
+            raise ValueError(
+                "LoGoNav requires a metric local goal (`goal_xy_m=[x_m, y_m]` in base_link or `goal_pose=[x_n, y_n, cos, sin]`)."
+            )
+        return self.predict_point_goal(
+            obs_images,
+            goal_xy_m,
+            goal_yaw_rad=goal_yaw_rad,
+            goal_heading_mode=goal_heading_mode,
+        )
+
+
 def _resolve_pytorch_checkpoint_and_config(
     model_path_or_name: Union[str, Path],
     *,
@@ -953,7 +1189,7 @@ def _resolve_pytorch_checkpoint_and_config(
 
 
 class PytorchLocalPlannerRuntime:
-    """Lazy vanilla PyTorch local planner runtime supporting ViNT, NoMaD, and FlowNav."""
+    """Lazy vanilla PyTorch local planner runtime supporting ViNT, NoMaD, FlowNav, and LoGoNav."""
 
     def __init__(
         self,
@@ -968,6 +1204,8 @@ class PytorchLocalPlannerRuntime:
         scheduler_type: Optional[str] = None,
         num_inference_steps: Optional[int] = None,
         k_steps: Optional[int] = None,
+        goal_heading_mode: Optional[str] = None,
+        goal_max_dist_m: Optional[float] = None,
         default_num_samples: int = 8,
         warmup: bool = True,
     ) -> None:
@@ -1001,6 +1239,10 @@ class PytorchLocalPlannerRuntime:
         effective_k_steps = k_steps if (k_steps is not None and int(k_steps) > 0) else num_inference_steps
         if effective_k_steps is not None and int(effective_k_steps) > 0:
             cfg["k_steps"] = int(effective_k_steps)
+        if goal_heading_mode:
+            cfg["goal_heading_mode"] = str(goal_heading_mode).strip().lower()
+        if goal_max_dist_m is not None:
+            cfg["goal_max_dist_m"] = float(goal_max_dist_m)
 
         model_type = str(cfg.get("model_type", "")).strip().lower()
         if model_type not in MODEL_REGISTRY:
@@ -1023,6 +1265,7 @@ class PytorchLocalPlannerRuntime:
         self.device = device
         self.model_name = canonical_name
         self.model_type = model_type
+        self.goal_type = "point" if model_type == "logonav" else str(cfg.get("goal_type", "image"))
         img_sz = cfg.get("image_size", [96, 96])
         self.image_size: Tuple[int, int] = (int(img_sz[0]), int(img_sz[1]))  # (W, H)
         self.context_size: int = int(cfg["context_size"])
@@ -1031,6 +1274,9 @@ class PytorchLocalPlannerRuntime:
         self.normalize: bool = bool(cfg.get("normalize", True))
         self.frame_rate: float = float(cfg.get("frame_rate", 4.0))
         self.k_steps: int = int(cfg.get("k_steps", 10))
+        self.metric_waypoint_spacing: float = float(cfg.get("metric_waypoint_spacing", 0.25))
+        self.goal_max_dist_m: float = float(cfg.get("goal_max_dist_m", 30.0))
+        self.goal_heading_mode: str = str(cfg.get("goal_heading_mode", "bearing")).strip().lower()
         self.mean = IMAGENET_MEAN
         self.std = IMAGENET_STD
         self.active_provider = f"PyTorchCUDA ({device})" if device.type == "cuda" else "PyTorchCPU"
@@ -1038,8 +1284,26 @@ class PytorchLocalPlannerRuntime:
         if warmup:
             w, h = self.image_size
             obs_dummy = np.zeros((1, 3 * (self.context_size + 1), h, w), dtype=np.float32)
-            goal_dummy = np.zeros((1, 3, h, w), dtype=np.float32)
+            if self.model_type == "logonav":
+                goal_dummy = np.asarray([[4.0, 0.0, 1.0, 0.0]], dtype=np.float32)
+            else:
+                goal_dummy = np.zeros((1, 3, h, w), dtype=np.float32)
             self.predict_tensors(obs_dummy, goal_dummy, num_samples=max(1, int(default_num_samples)))
+
+    def format_goal_pose(
+        self,
+        goal_xy_m: Sequence[float],
+        *,
+        goal_yaw_rad: Optional[float] = None,
+        goal_heading_mode: Optional[str] = None,
+    ) -> Tuple[np.ndarray, float]:
+        return format_logonav_goal_pose(
+            goal_xy_m,
+            goal_yaw_rad=goal_yaw_rad,
+            goal_heading_mode=goal_heading_mode or self.goal_heading_mode,
+            metric_waypoint_spacing=self.metric_waypoint_spacing,
+            goal_max_dist_m=self.goal_max_dist_m,
+        )
 
     def predict_tensors(
         self,
@@ -1049,9 +1313,19 @@ class PytorchLocalPlannerRuntime:
         num_samples: int = 8,
         goal_mask: int = 0,
         k_steps: Optional[int] = None,
+        euclidean_dist_m: Optional[float] = None,
     ) -> LocalPlannerPrediction:
         torch = self._torch
         obs_t = torch.from_numpy(np.ascontiguousarray(obs_tensor, dtype=np.float32)).to(self.device)
+        if self.model_type == "logonav":
+            gp_t = torch.from_numpy(np.ascontiguousarray(goal_tensor, dtype=np.float32).reshape(-1, 4)).to(self.device)
+            actions, dist, raw = self.trainer.predict_with_goal_pose(
+                obs_t,
+                gp_t,
+                euclidean_dist_m=euclidean_dist_m,
+            )
+            return LocalPlannerPrediction(actions=actions, distance=dist, raw_actions=raw)
+
         goal_t = torch.from_numpy(np.ascontiguousarray(goal_tensor, dtype=np.float32)).to(self.device)
         if self.model_type == "flownav":
             actions, dist, raw = self.trainer.predict_with_distance(
@@ -1070,17 +1344,61 @@ class PytorchLocalPlannerRuntime:
             )
         return LocalPlannerPrediction(actions=actions, distance=dist, raw_actions=raw)
 
+    def predict_point_goal(
+        self,
+        obs_images: Sequence[Image.Image],
+        goal_xy_m: Sequence[float],
+        *,
+        goal_yaw_rad: Optional[float] = None,
+        goal_heading_mode: Optional[str] = None,
+    ) -> LocalPlannerPrediction:
+        if self.model_type != "logonav":
+            raise ValueError(f"predict_point_goal is only supported for LoGoNav, not {self.model_type!r}")
+        expected = self.context_size + 1
+        if len(obs_images) != expected:
+            raise ValueError(f"{self.model_name} expects {expected} context images, got {len(obs_images)}")
+        obs_tensor = _preprocess_pil_stack(obs_images, self.image_size, self.mean, self.std)
+        goal_pose, dist_m = self.format_goal_pose(
+            goal_xy_m,
+            goal_yaw_rad=goal_yaw_rad,
+            goal_heading_mode=goal_heading_mode,
+        )
+        return self.predict_tensors(obs_tensor, goal_pose, euclidean_dist_m=dist_m)
+
     def predict(
         self,
         obs_images: Sequence[Image.Image],
         goal_image: Optional[Image.Image] = None,
         *,
+        goal_xy_m: Optional[Sequence[float]] = None,
+        goal_yaw_rad: Optional[float] = None,
+        goal_pose: Optional[Union[Sequence[float], np.ndarray]] = None,
+        goal_heading_mode: Optional[str] = None,
         num_samples: int = 8,
         goal_mask: int = 0,
         k_steps: Optional[int] = None,
         rng: Optional[np.random.Generator] = None,
     ) -> LocalPlannerPrediction:
         del rng
+        if self.model_type == "logonav":
+            if goal_pose is not None:
+                expected = self.context_size + 1
+                if len(obs_images) != expected:
+                    raise ValueError(f"{self.model_name} expects {expected} context images, got {len(obs_images)}")
+                obs_tensor = _preprocess_pil_stack(obs_images, self.image_size, self.mean, self.std)
+                gp_arr = np.asarray(goal_pose, dtype=np.float32).reshape(1, 4)
+                return self.predict_tensors(obs_tensor, gp_arr)
+            if goal_xy_m is None:
+                raise ValueError(
+                    "LoGoNav requires a metric local goal (`goal_xy_m=[x_m, y_m]` in base_link or `goal_pose=[x_n, y_n, cos, sin]`)."
+                )
+            return self.predict_point_goal(
+                obs_images,
+                goal_xy_m,
+                goal_yaw_rad=goal_yaw_rad,
+                goal_heading_mode=goal_heading_mode,
+            )
+
         expected = self.context_size + 1
         if len(obs_images) != expected:
             raise ValueError(f"{self.model_name} expects {expected} context images, got {len(obs_images)}")
@@ -1109,14 +1427,22 @@ def load_local_planner_runtime(
     scheduler_type: Optional[str] = None,
     num_inference_steps: Optional[int] = None,
     k_steps: Optional[int] = None,
+    goal_heading_mode: Optional[str] = None,
+    goal_max_dist_m: Optional[float] = None,
     checkpoint_path: Optional[Union[str, Path]] = None,
     model_config_path: Optional[Union[str, Path]] = None,
     checkpoints_dir: Optional[Union[str, Path]] = None,
     config_dir: Optional[Union[str, Path]] = None,
     default_num_samples: int = 8,
     warmup: bool = True,
-) -> Union[OnnxViNTRuntime, OnnxNoMaDRuntime, OnnxFlowNavRuntime, PytorchLocalPlannerRuntime]:
-    """Load an ONNX/TensorRT or vanilla PyTorch local planner runtime (ViNT, NoMaD, or FlowNav)."""
+) -> Union[
+    OnnxViNTRuntime,
+    OnnxNoMaDRuntime,
+    OnnxFlowNavRuntime,
+    OnnxLoGoNavRuntime,
+    PytorchLocalPlannerRuntime,
+]:
+    """Load an ONNX/TensorRT or vanilla PyTorch local planner runtime (ViNT, NoMaD, FlowNav, or LoGoNav)."""
 
     req = backend.strip().lower()
     if req in ("pytorch", "torch", "pytorch_cuda", "pytorch_cpu"):
@@ -1131,6 +1457,8 @@ def load_local_planner_runtime(
             scheduler_type=scheduler_type,
             num_inference_steps=num_inference_steps,
             k_steps=k_steps,
+            goal_heading_mode=goal_heading_mode,
+            goal_max_dist_m=goal_max_dist_m,
             default_num_samples=default_num_samples,
             warmup=warmup,
         )
@@ -1168,6 +1496,17 @@ def load_local_planner_runtime(
             trt_cache_dir=trt_cache_dir,
             k_steps=effective_k_steps,
             default_num_samples=default_num_samples,
+            warmup=warmup,
+        )
+    if model_type == "logonav":
+        return OnnxLoGoNavRuntime(
+            manifest_path,
+            backend=backend,
+            device_id=device_id,
+            fp16=fp16,
+            trt_cache_dir=trt_cache_dir,
+            goal_heading_mode=goal_heading_mode,
+            goal_max_dist_m=goal_max_dist_m,
             warmup=warmup,
         )
     raise ValueError(f"Unsupported local planner model_type in {manifest_path}: {model_type!r}")
