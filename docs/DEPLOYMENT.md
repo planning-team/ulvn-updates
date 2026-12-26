@@ -11,7 +11,7 @@ This guide documents the modernized deployment infrastructure added on top of th
 | **Mapping inputs & UI** | CLI directory-only (`--index-type hnsw`, `--num-threads 10`) | Safe defaults (`--index-type flat`, `--num-threads 1`), multi-format ingestion (image folder, multi-image list, `.mp4` video, `.zip`/`.tar*` archives), and a **FastAPI Web UI** (`ulvn_web/`) with persistent SQLite jobs & reconnectable SSE logs |
 | **Online VPR inference** | PyTorch `torch.hub` at runtime inside ROS | PyTorch-free **`OnnxVPRRuntime`** (`ulvn_core/vpr_runtime.py`) running exported ONNX models via **ONNX Runtime + TensorRT** (with persistent `.engine` caching) |
 | **ROS 2 online planner** | ROS 1 `BPL & BASS/bass.py` | Native **ROS 2 `ament_python`** package (`ros2/src/ulvn_ros2/`) using `ulvn_core/navigation.py` (BPL & BASS), pure-NumPy image conversion (no `cv_bridge`), 3 goal modes (ID / name / external image), configurable subgoal publishing, and strictly lazy debug thumbnails |
-| **ROS 2 local planner (ViNT / NoMaD)** | ROS 1 `BPL & BASS/local_planner.py` (PyTorch + `diffusers` + disk path `/goal_path`) | PyTorch/diffusers-free **`OnnxViNTRuntime` / `OnnxNoMaDRuntime`** (`ulvn_core/local_planner_runtime.py`, pure-NumPy DDPM/DDIM + ONNX Runtime TensorRT) and ROS 2 **`ulvn_local_planner`** node reading subgoal images from `.topograph` (default) or `/ulvn/subgoal_image` |
+| **ROS 2 local planner (ViNT / NoMaD / FlowNav)** | ROS 1 `BPL & BASS/local_planner.py` (PyTorch + `diffusers` + disk path `/goal_path`, no FlowNav) | Dual-mode **`ulvn_local_planner`** and dedicated **`ulvn_flownav_planner`** ROS 2 nodes supporting **both** PyTorch/diffusers-free **ONNX Runtime + TensorRT** (`OnnxViNTRuntime`, `OnnxNoMaDRuntime`, `OnnxFlowNavRuntime`) **and** lazy **vanilla PyTorch** (`PytorchLocalPlannerRuntime`, `inference_backend: "pytorch"`) across ViNT, NoMaD, and FlowNav |
 | **ROS 2 PD velocity controller** | Missing in legacy release | Pure-NumPy **`PDController`** (`ulvn_core/pd_controller.py`) and ROS 2 **`ulvn_pd_controller`** node (`ulvn_ros2/pd_controller_node.py`) converting `/ulvn/waypoint` into `/cmd_vel` `geometry_msgs/Twist` with curvature-preserving clamping, `/ulvn/reached_goal` zero-stop, and watchdog timeout |
 | **Containerization** | None | Rootless (`USER ${UID}:${GID}`) NVIDIA GPU Dockerfiles and Compose stacks for both Mapping (`docker-compose.mapping.yml`) and ROS 2 (`docker-compose.yml`) |
 
@@ -32,10 +32,11 @@ ulvn-updates/
 ├── ulvn_core/
 │   ├── topograph.py                 # SQLite3 .topograph writer/reader/validator
 │   ├── vpr_runtime.py               # Pure NumPy + Pillow + ONNX Runtime (TensorRT/CUDA/CPU)
-│   ├── local_planner_runtime.py     # Pure NumPy + Pillow + ONNX Runtime ViNT/NoMaD (+ NumPy DDPM/DDIM)
+│   ├── local_planner_runtime.py     # ViNT/NoMaD/FlowNav runtime (ONNX/TensorRT + lazy vanilla PyTorch)
 │   ├── pd_controller.py             # Pure NumPy/math waypoint-to-Twist PD controller + watchdog
 │   ├── io.py                        # Supports both .topograph and legacy 3-file topomaps
 │   └── navigation.py                # Single-source-of-truth ROS-free BPL & BASS
+├── vint_train/models/flownav/       # FlowNav vision + frozen DINOv2 ViT-S monocular depth-prior encoder
 ├── ulvn_mapping/
 │   ├── ingest.py                    # Image dir / multi-image / .mp4 / .zip / .tar* ingestion
 │   └── pipeline.py                  # 7-stage RAVEL wrapper outputting .topograph
@@ -47,12 +48,12 @@ ulvn-updates/
 │   ├── run_mapping_pipeline.py      # Delegates to ulvn_mapping.pipeline
 │   ├── validate_topomap.py          # Validates .topograph or legacy loose files
 │   ├── export_vpr_onnx.py           # Exports MegaLoc/DINOv2/ResNet to ONNX + .onnx.json sidecar
-│   └── export_local_planner_onnx.py # Exports ViNT & NoMaD checkpoints to ONNX + TensorRT verification
+│   └── export_local_planner_onnx.py # Exports ViNT, NoMaD & FlowNav checkpoints to ONNX + TensorRT verification
 └── ros2/
     ├── pixi.toml                    # Multi-distro RoboStack workspace (lyrical default, kilted, jazzy)
-    ├── pixi.lock                    # Locked ROS 2 workspace
+    ├── pixi.lock                    # Locked ROS 2 workspace (ORT/TensorRT + CUDA 12.8 PyTorch)
     ├── scripts/setup_trt_env.sh     # Pixi activation hook for CUDA/TensorRT shared libraries
-    └── src/ulvn_ros2/               # ROS 2 ament_python package (ulvn_planner, ulvn_local_planner, ulvn_pd_controller, ulvn_replay)
+    └── src/ulvn_ros2/               # ROS 2 package (ulvn_planner, ulvn_local_planner, ulvn_flownav_planner, ulvn_pd_controller, ulvn_replay)
 ```
 
 ---
@@ -186,9 +187,12 @@ docker compose -f docker-compose.mapping.yml run --rm mapping-cli \
 
 ---
 
-## 3. ONNX Export & TensorRT Conversion
+## 3. ONNX Export & TensorRT Conversion (Plus Vanilla PyTorch Mode)
 
-Online ROS 2 localization (`ulvn_planner`) and local planning (`ulvn_local_planner`) run **completely without PyTorch or `diffusers`**, using exported ONNX models + `.onnx.json` sidecar manifests accelerated via ONNX Runtime's **`TensorrtExecutionProvider`**.
+Online ROS 2 localization (`ulvn_planner`) runs exported ONNX models via ONNX Runtime's **`TensorrtExecutionProvider`**. The ROS 2 local planners (`ulvn_local_planner` and `ulvn_flownav_planner`) support **two inference modes** for **ViNT, NoMaD, and FlowNav**:
+
+1. **ONNX Runtime / TensorRT mode (`inference_backend: "auto"` | `"tensorrt"` | `"cuda"` | `"cpu"`, default):** Runs exported `.onnx` + `.onnx.json` manifests with **zero PyTorch or `diffusers` imports** at runtime (using pure-NumPy DDPM/DDIM for NoMaD and pure-NumPy fixed-step Euler ODE integration for FlowNav).
+2. **Vanilla PyTorch mode (`inference_backend: "pytorch"` | `"pytorch_cuda"` | `"pytorch_cpu"`):** Lazily imports PyTorch (`PytorchLocalPlannerRuntime`) and runs native PyTorch inference (`InferenceViNTTrainer`, `InferenceNoMaDTrainer`, `InferenceFlowNavTrainer`) directly from `.pth` checkpoints under `checkpoints/` without requiring ONNX export.
 
 ### Checkpoint Layout (ULVN Retrained vs. Original Authors)
 
@@ -199,12 +203,15 @@ checkpoints/
 ├── ulvn/                    # ULVN authors' retrained checkpoints
 │   ├── nomad_ulvn.pth
 │   └── vint_ulvn.pth
-└── original/                # Original ViNT / NoMaD authors' checkpoints (visualnav-transformer)
-    ├── nomad.pth
-    └── vint.pth
+└── original/                # Original ViNT / NoMaD / FlowNav authors' checkpoints
+    ├── nomad.pth            # robodhruv/visualnav-transformer
+    ├── vint.pth             # robodhruv/visualnav-transformer
+    └── flownav.pth          # FlowNav flownav_weights.pth (includes frozen DINOv2 ViT-S weights)
 ```
 
-Model configs live in `config/model_configs/` (`nomad_ulvn.yaml`, `vint_ulvn.yaml`, `nomad_original.yaml`, `vint_original.yaml`). Note that the original `vint.pth` training checkpoint pickles `warmup_scheduler.GradualWarmupScheduler` in its unused `scheduler` field; `inference_utils/vint_nomad.py` automatically stubs out missing training-only classes during `torch.load` so no legacy `warmup_scheduler` package is needed.
+Model configs live in `config/model_configs/` (`nomad_ulvn.yaml`, `vint_ulvn.yaml`, `nomad_original.yaml`, `vint_original.yaml`, `flownav_original.yaml`). Note that:
+- `flownav_weights.pth` (placed at `checkpoints/original/flownav.pth` or `flownav_weights.pth`) already bundles all 175 frozen Depth-Anything-V2 `DINOv2` (`vits`) weights inside `vision_encoder.depth_encoder.*`, so no separate `depth_anything_v2_vits.pth` file is needed at inference or export time.
+- The original `vint.pth` training checkpoint pickles `warmup_scheduler.GradualWarmupScheduler` in its unused `scheduler` field; `inference_utils/vint_nomad.py` automatically stubs out missing training-only classes during `torch.load` so no legacy `warmup_scheduler` package is needed.
 
 ---
 
@@ -236,21 +243,24 @@ Notes:
 
 ---
 
-### 3.2 Exporting ViNT & NoMaD Local Planners (ULVN & Original)
+### 3.2 Exporting ViNT, NoMaD & FlowNav Local Planners (ULVN & Original)
 
-Export **all 4 checkpoints** (`vint_ulvn`, `nomad_ulvn`, `vint_original`, `nomad_original`) and run automated CUDA ORT FP32 + TensorRT FP32/FP16 numerical verification:
+Export **all 5 checkpoints** (`vint_ulvn`, `nomad_ulvn`, `vint_original`, `nomad_original`, `flownav_original`) and run automated CUDA ORT FP32 + TensorRT FP32 (and optional `--verify-fp16`) numerical verification:
 
 ```bash
-# Export and verify all 4 models (ULVN retrained + original authors)
+# Export and verify all 5 models (ULVN retrained + original ViNT/NoMaD/FlowNav)
 uv run ulvn-export-local-planner \
   --model all \
   --output-dir models \
   --verify-dir /path/to/sample_images
 
+# Or export FlowNav specifically:
+uv run ulvn-export-local-planner --model flownav --output-dir models
+
 # Or export a specific group or single model:
-#   --model ulvn | original | vint | nomad | vint_ulvn | nomad_ulvn | vint_original | nomad_original
+#   --model ulvn | original | vint | nomad | flownav | vint_ulvn | nomad_ulvn | vint_original | nomad_original | flownav_original
 # Pass --skip-missing if only a subset of checkpoints is present on disk.
-uv run ulvn-export-local-planner --model original --output-dir models
+uv run ulvn-export-local-planner --model original --skip-missing --output-dir models
 ```
 
 Generated artifacts in `models/`:
@@ -261,6 +271,7 @@ Generated artifacts in `models/`:
 | `vint_ulvn` | — | `checkpoints/ulvn/vint_ulvn.pth` | `vint_ulvn.onnx.json`, `vint_ulvn.onnx` |
 | `nomad_original` | `nomad` | `checkpoints/original/nomad.pth` | `nomad_original.onnx.json`, `nomad_original_vision.onnx`, `nomad_original_noise_pred.onnx` |
 | `vint_original` | `vint` | `checkpoints/original/vint.pth` | `vint_original.onnx.json`, `vint_original.onnx` |
+| `flownav_original` | `flownav` | `checkpoints/original/flownav.pth` | `flownav_original.onnx.json`, `flownav_original_vision.onnx`, `flownav_original_noise_pred.onnx` |
 
 ### 3.3 How TensorRT Conversion & Caching Works
 
@@ -269,9 +280,9 @@ You do **not** run a separate `trtexec` step — ONNX Runtime's `TensorrtExecuti
 1. **ONNX Graph Cleanups for TensorRT:**
    - **EfficientNet Swish:** `efficientnet_pytorch`'s custom autograd `MemoryEfficientSwish` is replaced with standard `x * sigmoid(x)` (`set_swish(memory_efficient=False)`) so ONNX/TRT fuse it cleanly.
    - **ViNT:** In-place slice assignments (`action_pred[:, :, :2] = ...`) are rewritten out-of-place (`torch.cat`) to avoid `ScatterND` nodes.
-   - **NoMaD Vision Encoder:** Boolean `src_key_padding_mask` is replaced with explicit float additive attention masks (`0.0` / `-1e9`) so both goal-conditioned (`goal_mask=0`) and goal-masked (`goal_mask=1`) modes run natively on TensorRT, and `dist_pred_net` is fused as a second output.
-   - **NoMaD Diffusion UNet (`noise_pred_net`):** Exported with a dynamic `num_samples` batch axis (`sample`, `timestep`, `global_cond`) and configured with an explicit TensorRT optimization profile (`min=1`, `opt=num_samples`, `max=16`) so one cached engine serves any `num_samples` in `[1, 16]` without recompilation.
-   - **Diffusion Scheduler:** Implemented in pure NumPy (`NumpyDiffusionScheduler` in `ulvn_core/local_planner_runtime.py`) matching `diffusers`'s `squaredcos_cap_v2` DDPM and DDIM schedulers to `< 1e-5`.
+   - **NoMaD / FlowNav Vision Encoders:** Boolean `src_key_padding_mask` is replaced with explicit float additive attention masks (`0.0` / `-1e4`) so both goal-conditioned (`goal_mask=0`) and goal-masked (`goal_mask=1`) modes run natively on TensorRT, and `dist_pred_net` is fused as a second output. For **FlowNav**, DINOv2's fractional-scale bicubic `interpolate_pos_encoding` is precomputed into a static `[1, 50, 384]` positional embedding buffer for `98×98` (`7×7` patches) and `AdaptiveAvgPool1d(64)` (`49 → 64` upsampling) is lowered into its exact `[49, 64]` linear pooling matrix (`0.0` discrepancy vs PyTorch).
+   - **NoMaD Diffusion / FlowNav Velocity UNet (`noise_pred_net`):** Exported with a dynamic `num_samples` batch axis (`sample`, `timestep`, `global_cond`) and configured with an explicit TensorRT optimization profile (`min=1`, `opt=num_samples`, `max=16`) so one cached engine serves any `num_samples` in `[1, 16]` without recompilation.
+   - **Schedulers / Integrators:** NoMaD uses pure-NumPy `NumpyDiffusionScheduler` (`squaredcos_cap_v2` DDPM/DDIM matching `diffusers` to `< 1e-5`); FlowNav uses fixed-step Euler ODE integration over `linspace(0.0, 1.0, k_steps)` (matching `torchdiffeq.odeint(..., method="euler")` without `torchdiffeq`, including `k_steps=1` single-step `0 → 1` mode).
 2. **Engine & Timing Cache Behavior:**
    - **Cold build (first time on a GPU architecture, e.g. `sm80`):** TensorRT profiles tactics across EfficientNet's conv layers and saves `TensorrtExecutionProvider_TRTKernel_*.engine` + `TensorrtExecutionProvider_cache_sm*.timing` into `ULVN_TRT_CACHE_DIR`. The very first EfficientNet model takes ~2–3 minutes; subsequent models sharing the same timing cache compile much faster.
    - **Warm startup (cached):** Subsequent startups (including inside Docker when `./cache/trt` is bind-mounted to `/var/cache/ulvn/trt`) load the cached `.engine` in **~1–2 seconds**.
@@ -280,6 +291,7 @@ You do **not** run a separate `trtexec` step — ONNX Runtime's `TensorrtExecuti
    - **`trt_fp16: false` (TensorRT FP32) is the default for `ulvn_local_planner`** because it runs far above the 4 Hz control rate while maintaining near-exact PyTorch parity across **all** GPU generations (Turing `sm_75`, Ampere `sm_80`, Ada, Blackwell):
      - **ViNT (`vint_ulvn` & `vint_original`):** ~4.3 ms/infer (A100) / ~8 ms (Turing), `max_xy_err <= 1e-4` vs PyTorch.
      - **NoMaD (`nomad_ulvn` & `nomad_original`, full vision + 10 diffusion steps × 8 samples):** ~13.0 ms/infer (A100) / ~15.8 ms/infer (Turing, **~63 Hz**), `obs_cond` cosine similarity `1.000000`, mean 10-step rollout error `<= 0.001` (`0.000001` on Turing FP32).
+     - **FlowNav (`flownav_original`, EfficientNet-B0 + DINOv2 ViT-S depth prior + 9 Euler ODE steps × 8 samples):** ~12.9 ms/infer (A100 FP32, **~77 Hz**, ~7× faster than ORT CUDA FP32 at ~90.9 ms), `obs_cond` cosine similarity `1.000000`, mean Euler rollout error `<= 0.001` (~11.0 ms/infer in FP16 on Ampere+).
    - **Pre-Ampere (Turing `sm_75`) FP16 caveat for NoMaD:** On pre-Ampere GPUs, `trt_fp16: true` can degrade NoMaD's EfficientNet-GroupNorm vision encoder (`cond_cos ~0.97`, `cond_err ~4.0`) because early GroupNorm layers reduce `x^2` over 36,864 elements in FP16 and saturate `65504`. On Ampere+ (`sm_80+`), FP16 stays accurate (`cond_cos >= 0.999999`, ~11.6 ms NoMaD / ~2.0 ms ViNT) and can be opted into with `trt_fp16:=true` or `ULVN_TRT_FP16=true` (and tested during export via `--verify-fp16`).
 4. **Preventing Silent CPU Fallback:**
    - Pass `ULVN_INFERENCE_BACKEND=tensorrt` (or `inference_backend:=tensorrt`) in production so the node fails fast if `TensorrtExecutionProvider` cannot initialize (e.g. missing GPU passthrough or CUDA/TensorRT shared libraries). `auto` falls back `TensorRT → CUDA → CPU` and logs the active provider at startup.
@@ -346,7 +358,54 @@ ULVN_MAX_W=0.4 \
 pixi run run-navigation
 ```
 
-> **Synchronized speed tuning (`ULVN_MAX_V` & `ULVN_MAX_W`):** Setting `ULVN_MAX_V` / `ULVN_MAX_W` (or `max_v:=... max_w:=...` on `ulvn_navigation.launch.py`) updates **both** `ulvn_local_planner` (metric waypoint scaling `max_v / frame_rate`) and `ulvn_pd_controller` (velocity & curvature clamping) together so they never drift out of sync. Pass `enable_pd_controller:=false` to `ulvn_navigation.launch.py` if you only want `/ulvn/waypoint` without `/cmd_vel`.
+To launch the **FlowNav ROS 2 local planner** standalone (`ulvn_flownav_planner`) or the **full ULVN + FlowNav + PD controller stack** (`ulvn_flownav_navigation.launch.py`) in **TensorRT mode**:
+
+```bash
+cd ros2
+# Standalone FlowNav local planner (TensorRT FP32)
+ULVN_TOPOGRAPH_PATH=$(realpath ../outputs/my_scene.topograph) \
+ULVN_MODELS_DIR=$(realpath ../models) \
+ULVN_TRT_CACHE_DIR=$(realpath ../cache/trt) \
+ULVN_INFERENCE_BACKEND=tensorrt \
+ULVN_FLOWNAV_K_STEPS=10 \
+pixi run run-flownav-planner
+
+# Or full 3-node stack (ulvn_planner + ulvn_flownav_planner + ulvn_pd_controller -> /cmd_vel)
+ULVN_TOPOGRAPH_PATH=$(realpath ../outputs/my_scene.topograph) \
+ULVN_MODELS_DIR=$(realpath ../models) \
+ULVN_TRT_CACHE_DIR=$(realpath ../cache/trt) \
+ULVN_INFERENCE_BACKEND=tensorrt \
+ULVN_FLOWNAV_K_STEPS=10 \
+ULVN_MAX_V=0.3 \
+ULVN_MAX_W=0.4 \
+pixi run run-flownav-navigation
+```
+
+To run **ViNT, NoMaD, or FlowNav in vanilla PyTorch inference mode** (`inference_backend=pytorch`, loading `.pth` checkpoints directly from `checkpoints/` while keeping `ulvn_planner` global VPR on TensorRT via `ULVN_LOCAL_INFERENCE_BACKEND=pytorch`):
+
+```bash
+cd ros2
+# Full 3-node stack with FlowNav in vanilla PyTorch mode (global VPR stays on TensorRT)
+ULVN_TOPOGRAPH_PATH=$(realpath ../outputs/my_scene.topograph) \
+ULVN_MODELS_DIR=$(realpath ../models) \
+ULVN_CHECKPOINTS_DIR=$(realpath ../checkpoints) \
+ULVN_TRT_CACHE_DIR=$(realpath ../cache/trt) \
+ULVN_INFERENCE_BACKEND=tensorrt \
+ULVN_LOCAL_INFERENCE_BACKEND=pytorch \
+pixi run run-flownav-navigation
+
+# Or run ViNT / NoMaD / FlowNav in vanilla PyTorch via ulvn_navigation.launch.py:
+#   ULVN_LOCAL_PLANNER_MODEL=nomad_ulvn | vint_ulvn | nomad | vint | flownav
+ULVN_TOPOGRAPH_PATH=$(realpath ../outputs/my_scene.topograph) \
+ULVN_MODELS_DIR=$(realpath ../models) \
+ULVN_CHECKPOINTS_DIR=$(realpath ../checkpoints) \
+ULVN_INFERENCE_BACKEND=tensorrt \
+ULVN_LOCAL_INFERENCE_BACKEND=pytorch \
+ULVN_LOCAL_PLANNER_MODEL=nomad_ulvn \
+pixi run run-navigation
+```
+
+> **Synchronized speed tuning (`ULVN_MAX_V` & `ULVN_MAX_W`):** Setting `ULVN_MAX_V` / `ULVN_MAX_W` (or `max_v:=... max_w:=...` on `ulvn_navigation.launch.py` / `ulvn_flownav_navigation.launch.py`) updates **both** the local planner (metric waypoint scaling `max_v / frame_rate`) and `ulvn_pd_controller` (velocity & curvature clamping) together so they never drift out of sync. Pass `enable_pd_controller:=false` if you only want `/ulvn/waypoint` without `/cmd_vel`.
 
 You can also run the **PD velocity controller** standalone:
 
@@ -444,7 +503,9 @@ Goals can also be set at startup via `ros2/src/ulvn_ros2/config/ulvn_planner.yam
 
 ---
 
-## 6. Working with the ROS 2 Local Planner Node (`ulvn_local_planner`)
+## 6. Working with the ROS 2 Local Planner Nodes (`ulvn_local_planner` & `ulvn_flownav_planner`)
+
+`ulvn_local_planner` (`ulvn_local_planner_node`) runs any of the 5 supported local planners (`nomad_ulvn`, `vint_ulvn`, `nomad_original`/`nomad`, `vint_original`/`vint`, `flownav_original`/`flownav`). `ulvn_flownav_planner` (`ulvn_flownav_planner_node`, configured by `config/ulvn_flownav_planner.yaml` and launched by `ulvn_flownav_planner.launch.py` / `ulvn_flownav_navigation.launch.py`) is a dedicated FlowNav entry point defaulting to `flownav_original` and `k_steps: 10`.
 
 ### Subgoal Input Modes (`subgoal_input_mode`)
 
@@ -466,16 +527,19 @@ Goals can also be set at startup via `ros2/src/ulvn_ros2/config/ulvn_planner.yam
 | **Pub (lazy)** | `/ulvn/debug/trajectory_marker` | `visualization_msgs/msg/Marker` | RViz `POINTS` trajectory marker in `base_link`; zero work when subscriber count is `0` |
 | **Pub (lazy)** | `/ulvn/debug/local_subgoal_thumbnail` | `sensor_msgs/msg/Image` | Active subgoal preview thumbnail; zero work when subscriber count is `0` |
 
-### Key Parameters (`ros2/src/ulvn_ros2/config/ulvn_local_planner.yaml`)
+### Key Parameters (`ros2/src/ulvn_ros2/config/ulvn_local_planner.yaml` & `ulvn_flownav_planner.yaml`)
 
-- `model_name` / `ULVN_LOCAL_PLANNER_MODEL`: `nomad_ulvn` (default) | `vint_ulvn` | `nomad_original` (alias: `nomad`) | `vint_original` (alias: `vint`)
-- `onnx_model_path` / `ULVN_LOCAL_PLANNER_ONNX_PATH`: optional explicit `.onnx` or `.onnx.json` manifest path
+- `model_name` / `ULVN_LOCAL_PLANNER_MODEL`: `nomad_ulvn` (default in `ulvn_local_planner`) | `vint_ulvn` | `nomad_original` (alias: `nomad`) | `vint_original` (alias: `vint`) | `flownav_original` (alias: `flownav`, default in `ulvn_flownav_planner`)
+- `inference_backend` / `ULVN_LOCAL_INFERENCE_BACKEND` / `ULVN_INFERENCE_BACKEND`: `auto` | `tensorrt` | `cuda` | `cpu` (ONNX Runtime modes, zero PyTorch imported) | `pytorch` | `pytorch_cuda` | `pytorch_cpu` (vanilla PyTorch mode from `.pth` checkpoints)
+- `onnx_model_path` / `ULVN_LOCAL_PLANNER_ONNX_PATH`: optional explicit `.onnx` or `.onnx.json` manifest path (ONNX/TRT modes)
+- `checkpoints_dir` / `ULVN_CHECKPOINTS_DIR`: directory containing `ulvn/` and `original/` `.pth` checkpoints (`pytorch` mode)
+- `checkpoint_path` / `ULVN_LOCAL_PLANNER_CKPT_PATH` and `model_config_path` / `ULVN_LOCAL_PLANNER_CONFIG_PATH`: optional explicit `.pth` checkpoint and `.yaml` config overrides (`pytorch` mode)
 - `subgoal_input_mode` / `ULVN_SUBGOAL_INPUT_MODE`: `topograph` (default) | `topic`
-- `inference_backend` / `ULVN_INFERENCE_BACKEND`: `auto` | `tensorrt` | `cuda` | `cpu`
 - `image_topic` / `ULVN_IMAGE_TOPIC`: live camera topic (default `/camera/image_raw`)
 - `trt_fp16` / `ULVN_TRT_FP16`: `false` (default, exact FP32 across Turing/Ampere+) | `true` (optional FP16 on Ampere+)
-- `num_samples` / `ULVN_LOCAL_PLANNER_NUM_SAMPLES`: diffusion trajectory batch size for NoMaD (default `8`)
-- `scheduler_type`: `""` (use model manifest default `ddpm`) | `ddpm` | `ddim`
+- `num_samples` / `ULVN_LOCAL_PLANNER_NUM_SAMPLES`: trajectory sample batch size for NoMaD & FlowNav (default `8`)
+- `k_steps` / `ULVN_FLOWNAV_K_STEPS`: FlowNav Euler ODE time-grid points in `[0, 1]` (default `10`; set `2` or `1` for single-step Euler mode)
+- `scheduler_type`: `""` (use model manifest default `ddpm`) | `ddpm` | `ddim` (NoMaD)
 - `max_v` / `ULVN_MAX_V` (`0.3` m/s), `max_w` / `ULVN_MAX_W` (`0.4` rad/s), `frame_rate` (`4.0`), `rate_hz` (`4.0`), `waypoint_idx` (`3`), `stop_on_goal_reached` (`true`)
 
 ---

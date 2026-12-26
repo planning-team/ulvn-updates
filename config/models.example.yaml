@@ -22,6 +22,10 @@ vint_original:
   config_path: model_configs/vint_original.yaml
   ckpt_path: ../checkpoints/original/vint.pth
 
+flownav_original:
+  config_path: model_configs/flownav_original.yaml
+  ckpt_path: ../checkpoints/original/flownav.pth
+
 # Short aliases pointing to the original authors' checkpoints
 nomad:
   config_path: model_configs/nomad_original.yaml
@@ -30,3 +34,7 @@ nomad:
 vint:
   config_path: model_configs/vint_original.yaml
   ckpt_path: ../checkpoints/original/vint.pth
+
+flownav:
+  config_path: model_configs/flownav_original.yaml
+  ckpt_path: ../checkpoints/original/flownav.pth

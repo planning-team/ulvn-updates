@@ -10,7 +10,9 @@ import yaml
 
 from ulvn_core.local_planner_runtime import (
     NumpyDiffusionScheduler,
+    OnnxFlowNavRuntime,
     OnnxNoMaDRuntime,
+    PytorchLocalPlannerRuntime,
     load_local_planner_runtime,
 )
 
@@ -208,6 +210,114 @@ def test_nomad_onnx_and_trt_accuracy_and_dynamic_samples(
         assert np.all(np.isfinite(pred.actions))
 
 
+def test_flownav_onnx_and_trt_accuracy_and_dynamic_samples() -> None:
+    import torch
+    from inference_utils.vint_nomad import InferenceFlowNavTrainer
+    from scripts.export_local_planner_onnx import verify_flownav_export
+
+    manifest_path = REPO_ROOT / "models" / "flownav_original.onnx.json"
+    ckpt_path = REPO_ROOT / "checkpoints" / "original" / "flownav.pth"
+    cfg_path = REPO_ROOT / "config" / "model_configs" / "flownav_original.yaml"
+    if not manifest_path.is_file() or not ckpt_path.is_file():
+        pytest.skip("flownav_original manifest or checkpoint not present")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA GPU required for TensorRT verification")
+
+    cfg = yaml.safe_load(cfg_path.read_text())
+    cfg["device"] = torch.device("cpu")
+    trainer = InferenceFlowNavTrainer(cfg, str(ckpt_path))
+    assert not trainer.checkpoint_missing_keys
+    assert not trainer.checkpoint_unexpected_keys
+
+    is_ampere_plus = torch.cuda.get_device_capability()[0] >= 8
+    imgs = sorted(TEST_SEQ_DIR.glob("*.jpg"))[:12] if TEST_SEQ_DIR.is_dir() else []
+    res = verify_flownav_export(
+        trainer=trainer,
+        manifest_path=manifest_path,
+        image_paths=imgs,
+        verify_trt=True,
+        verify_trt_fp16=is_ampere_plus,
+        strict_fp16=is_ampere_plus,
+        trt_cache_dir=REPO_ROOT / "cache" / "trt",
+        num_samples=8,
+        k_steps=10,
+    )
+    assert "TensorrtExecutionProvider" in res["trt_fp32"]["provider"]
+    if is_ampere_plus:
+        assert "TensorrtExecutionProvider" in res["trt_fp16"]["provider"]
+
+    rt = OnnxFlowNavRuntime(
+        manifest_path,
+        backend="tensorrt",
+        fp16=False,
+        trt_cache_dir=REPO_ROOT / "cache" / "trt",
+        warmup=True,
+    )
+    obs = np.zeros((1, 3 * (rt.context_size + 1), rt.image_size[1], rt.image_size[0]), dtype=np.float32)
+    goal = np.zeros((1, 3, rt.image_size[1], rt.image_size[0]), dtype=np.float32)
+
+    with torch.no_grad():
+        pt_cond_masked = trainer.model(
+            "vision_encoder",
+            obs_img=torch.from_numpy(obs),
+            goal_img=torch.from_numpy(goal),
+            input_goal_mask=torch.ones((1,), dtype=torch.long),
+        ).numpy()
+    rt_cond_masked, _ = rt.encode_vision(obs, goal, goal_mask=1)
+    cos_masked = float(
+        np.dot(rt_cond_masked[0], pt_cond_masked[0])
+        / (np.linalg.norm(rt_cond_masked[0]) * np.linalg.norm(pt_cond_masked[0]))
+    )
+    assert cos_masked >= 0.9999, f"FlowNav masked vision cosine similarity too low: {cos_masked}"
+    assert np.max(np.abs(rt_cond_masked - pt_cond_masked)) < 0.1
+
+    # Verify dynamic num_samples and k_steps (including 1-step Euler mode)
+    for n, k in ((1, 1), (4, 5), (8, 10)):
+        pred = rt.predict_tensors(obs, goal, num_samples=n, k_steps=k)
+        assert pred.actions.shape == (n, rt.len_traj_pred, 2)
+        assert np.all(np.isfinite(pred.actions))
+
+
+@pytest.mark.parametrize(
+    ("alias_or_name", "expected_name", "expected_type", "ckpt_rel"),
+    [
+        ("vint", "vint_original", "vint", "checkpoints/original/vint.pth"),
+        ("nomad", "nomad_original", "nomad", "checkpoints/original/nomad.pth"),
+        ("flownav", "flownav_original", "flownav", "checkpoints/original/flownav.pth"),
+    ],
+)
+def test_pytorch_local_planner_runtime_vint_nomad_flownav(
+    alias_or_name: str,
+    expected_name: str,
+    expected_type: str,
+    ckpt_rel: str,
+) -> None:
+    from PIL import Image
+
+    ckpt_path = REPO_ROOT / ckpt_rel
+    if not ckpt_path.is_file():
+        pytest.skip(f"Checkpoint not present: {ckpt_path}")
+
+    rt = load_local_planner_runtime(
+        alias_or_name,
+        backend="pytorch",
+        checkpoints_dir=REPO_ROOT / "checkpoints",
+        default_num_samples=4,
+        warmup=True,
+    )
+    assert isinstance(rt, PytorchLocalPlannerRuntime)
+    assert rt.model_name == expected_name
+    assert rt.model_type == expected_type
+    assert rt.active_provider.startswith("PyTorch")
+
+    imgs = [Image.new("RGB", (160, 120), (30 * i, 60, 90)) for i in range(rt.context_size + 2)]
+    pred = rt.predict(imgs[: rt.context_size + 1], imgs[-1], num_samples=4)
+    expected_batch = 1 if expected_type == "vint" else 4
+    assert pred.actions.shape == (expected_batch, rt.len_traj_pred, 2)
+    assert np.all(np.isfinite(pred.actions))
+    assert np.isfinite(pred.distance)
+
+
 def test_short_aliases_resolve_to_original_models() -> None:
     models_dir = REPO_ROOT / "models"
     if not (models_dir / "vint_original.onnx.json").is_file() or not (models_dir / "nomad_original.onnx.json").is_file():
@@ -216,3 +326,7 @@ def test_short_aliases_resolve_to_original_models() -> None:
     rt_n = load_local_planner_runtime("nomad", models_dir=models_dir, backend="cpu", warmup=False)
     assert rt_v.model_name == "vint_original"
     assert rt_n.model_name == "nomad_original"
+    if (models_dir / "flownav_original.onnx.json").is_file():
+        rt_f = load_local_planner_runtime("flownav", models_dir=models_dir, backend="cpu", warmup=False)
+        assert rt_f.model_name == "flownav_original"
+        assert rt_f.model_type == "flownav"

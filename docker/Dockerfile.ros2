@@ -8,6 +8,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     ROS_DISTRO=${ROS_DISTRO} \
     ULVN_MODELS_DIR=/var/cache/ulvn/models \
+    ULVN_CHECKPOINTS_DIR=/var/cache/ulvn/checkpoints \
     ULVN_TRT_CACHE_DIR=/var/cache/ulvn/trt \
     ROS_LOG_DIR=/tmp/ros_log
 
@@ -25,12 +26,16 @@ RUN groupadd -g "${GID}" -o rosuser || true \
 WORKDIR /app
 
 COPY pyproject.toml README.md ./
+COPY config ./config
 COPY ulvn_core ./ulvn_core
+COPY inference_utils ./inference_utils
+COPY vint_train ./vint_train
+COPY diffusion_policy ./diffusion_policy
 COPY ros2/pixi.toml ros2/pixi.lock ./ros2/
 COPY ros2/scripts ./ros2/scripts
 COPY ros2/src ./ros2/src
 
-RUN mkdir -p /data /var/cache/ulvn/models /var/cache/ulvn/trt /home/rosuser/.cache \
+RUN mkdir -p /data /var/cache/ulvn/models /var/cache/ulvn/checkpoints /var/cache/ulvn/trt /home/rosuser/.cache \
     && chown -R "${UID}:${GID}" /app /data /var/cache/ulvn /home/rosuser
 
 USER ${UID}:${GID}

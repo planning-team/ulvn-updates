@@ -1,7 +1,8 @@
-"""Pure NumPy + Pillow + ONNX Runtime local planner runtime for ViNT and NoMaD.
+"""Local planner runtime for ViNT, NoMaD, and FlowNav (ONNX Runtime / TensorRT & lazy vanilla PyTorch).
 
-Intentionally free of PyTorch, diffusers, and ROS dependencies so it can run
-inside the lightweight Pixi ROS 2 environment with TensorRT/CUDA/CPU providers.
+Intentionally free of top-level PyTorch, diffusers, and ROS imports so ONNX/TensorRT
+inference runs inside lightweight environments without importing torch or diffusers.
+When ``backend='pytorch'`` is explicitly requested, PyTorch trainers are imported lazily.
 """
 
 from __future__ import annotations
@@ -236,6 +237,19 @@ def _preprocess_pil_stack(
 MODEL_NAME_ALIASES: Dict[str, str] = {
     "nomad": "nomad_original",
     "vint": "vint_original",
+    "flownav": "flownav_original",
+}
+
+PYTORCH_MODEL_SPECS: Dict[str, Tuple[str, Tuple[str, ...], str]] = {
+    "vint_ulvn": ("vint", ("ulvn/vint_ulvn.pth",), "model_configs/vint_ulvn.yaml"),
+    "nomad_ulvn": ("nomad", ("ulvn/nomad_ulvn.pth",), "model_configs/nomad_ulvn.yaml"),
+    "vint_original": ("vint", ("original/vint.pth", "vint.pth"), "model_configs/vint_original.yaml"),
+    "nomad_original": ("nomad", ("original/nomad.pth", "nomad.pth"), "model_configs/nomad_original.yaml"),
+    "flownav_original": (
+        "flownav",
+        ("original/flownav.pth", "original/flownav_weights.pth", "flownav.pth", "flownav_weights.pth"),
+        "model_configs/flownav_original.yaml",
+    ),
 }
 
 
@@ -595,6 +609,495 @@ class OnnxNoMaDRuntime:
         )
 
 
+class OnnxFlowNavRuntime:
+    """Pure NumPy + ONNX Runtime inference wrapper for FlowNav (DINOv2+ViNT vision + Flow Matching Euler UNet)."""
+
+    model_type: str = "flownav"
+
+    def __init__(
+        self,
+        manifest_or_onnx_path: Union[str, Path],
+        *,
+        backend: str = "auto",
+        device_id: int = 0,
+        fp16: bool = False,
+        trt_cache_dir: Optional[Union[str, Path]] = None,
+        k_steps: Optional[int] = None,
+        default_num_samples: int = 8,
+        max_num_samples: int = 16,
+        warmup: bool = True,
+    ) -> None:
+        manifest_path, sidecar = _resolve_manifest(manifest_or_onnx_path)
+        if sidecar.get("model_type") != "flownav":
+            raise ValueError(f"Expected model_type='flownav' in {manifest_path}, got {sidecar.get('model_type')!r}")
+
+        self.manifest_path = manifest_path
+        self.sidecar = sidecar
+        self.model_name = str(sidecar.get("model_name", "flownav_original"))
+        img_sz = sidecar.get("image_size", [96, 96])
+        self.image_size: Tuple[int, int] = (int(img_sz[0]), int(img_sz[1]))  # (W, H)
+        self.context_size: int = int(sidecar.get("context_size", 3))
+        self.len_traj_pred: int = int(sidecar.get("len_traj_pred", 8))
+        self.encoding_size: int = int(sidecar.get("encoding_size", 256))
+        self.learn_angle: bool = bool(sidecar.get("learn_angle", False))
+        self.normalize: bool = bool(sidecar.get("normalize", True))
+        self.frame_rate: float = float(sidecar.get("frame_rate", 4.0))
+        self.k_steps: int = max(1, int(k_steps if k_steps is not None else sidecar.get("k_steps", 10)))
+        self.mean = np.asarray(sidecar.get("mean", [0.485, 0.456, 0.406]), dtype=np.float32).reshape(1, 1, 3)
+        self.std = np.asarray(sidecar.get("std", [0.229, 0.224, 0.225]), dtype=np.float32).reshape(1, 1, 3)
+
+        stats_raw = sidecar.get("action_stats", DEFAULT_ACTION_STATS)
+        self.action_min = np.asarray(stats_raw["min"], dtype=np.float32)
+        self.action_max = np.asarray(stats_raw["max"], dtype=np.float32)
+
+        onnx_files = sidecar.get("onnx_files", {})
+        self.vision_onnx_path = (manifest_path.parent / onnx_files["vision_encoder"]).resolve()
+        self.noise_onnx_path = (manifest_path.parent / onnx_files["noise_pred_net"]).resolve()
+
+        cache_dir = Path(
+            trt_cache_dir or os.environ.get("ULVN_TRT_CACHE_DIR", "") or (Path.cwd() / "cache" / "trt")
+        ).resolve()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        self.trt_cache_dir = cache_dir
+
+        self.vision_session, vision_provider = _create_ort_session(
+            self.vision_onnx_path,
+            backend=backend,
+            device_id=device_id,
+            fp16=fp16,
+            trt_cache_dir=cache_dir,
+        )
+
+        opt_n = max(1, int(default_num_samples))
+        max_n = max(opt_n, int(max_num_samples))
+        t_len = self.len_traj_pred
+        c_dim = self.encoding_size
+        noise_trt_extra = {
+            "trt_profile_min_shapes": f"sample:1x{t_len}x2,timestep:1,global_cond:1x{c_dim}",
+            "trt_profile_opt_shapes": f"sample:{opt_n}x{t_len}x2,timestep:{opt_n},global_cond:{opt_n}x{c_dim}",
+            "trt_profile_max_shapes": f"sample:{max_n}x{t_len}x2,timestep:{max_n},global_cond:{max_n}x{c_dim}",
+        }
+        self.noise_session, noise_provider = _create_ort_session(
+            self.noise_onnx_path,
+            backend=backend,
+            device_id=device_id,
+            fp16=fp16,
+            trt_cache_dir=cache_dir,
+            trt_extra_options=noise_trt_extra,
+        )
+        self.active_provider = vision_provider if vision_provider == noise_provider else f"{vision_provider}/{noise_provider}"
+        self.vision_provider = vision_provider
+        self.noise_provider = noise_provider
+
+        if warmup:
+            w, h = self.image_size
+            obs_dummy = np.zeros((1, 3 * (self.context_size + 1), h, w), dtype=np.float32)
+            goal_dummy = np.zeros((1, 3, h, w), dtype=np.float32)
+            mask_dummy = np.zeros((1,), dtype=np.int64)
+            cond, _ = self.vision_session.run(
+                ["obs_cond", "dist_pred"],
+                {"obs_img": obs_dummy, "goal_img": goal_dummy, "input_goal_mask": mask_dummy},
+            )
+            cond_rep = np.repeat(cond, opt_n, axis=0)
+            sample_dummy = np.zeros((opt_n, t_len, 2), dtype=np.float32)
+            t_dummy = np.zeros((opt_n,), dtype=np.float32)
+            self.noise_session.run(
+                ["noise_pred"],
+                {"sample": sample_dummy, "timestep": t_dummy, "global_cond": cond_rep},
+            )
+
+    def encode_vision(
+        self,
+        obs_tensor: np.ndarray,
+        goal_tensor: np.ndarray,
+        goal_mask: int = 0,
+    ) -> Tuple[np.ndarray, float]:
+        mask_arr = np.asarray([int(goal_mask)], dtype=np.int64)
+        obs_cond, dist_pred = self.vision_session.run(
+            ["obs_cond", "dist_pred"],
+            {
+                "obs_img": np.ascontiguousarray(obs_tensor, dtype=np.float32),
+                "goal_img": np.ascontiguousarray(goal_tensor, dtype=np.float32),
+                "input_goal_mask": mask_arr,
+            },
+        )
+        return np.asarray(obs_cond, dtype=np.float32), float(np.asarray(dist_pred, dtype=np.float32).reshape(-1)[0])
+
+    def predict_velocity(
+        self,
+        sample: np.ndarray,
+        timestep: Union[int, float, np.ndarray],
+        global_cond: np.ndarray,
+    ) -> np.ndarray:
+        n = sample.shape[0]
+        if np.ndim(timestep) == 0:
+            t_arr = np.full((n,), float(timestep), dtype=np.float32)
+        else:
+            t_arr = np.asarray(timestep, dtype=np.float32).reshape(n)
+        out = self.noise_session.run(
+            ["noise_pred"],
+            {
+                "sample": np.ascontiguousarray(sample, dtype=np.float32),
+                "timestep": t_arr,
+                "global_cond": np.ascontiguousarray(global_cond, dtype=np.float32),
+            },
+        )[0]
+        return np.asarray(out, dtype=np.float32)
+
+    def _flow_to_actions(self, flow_output: np.ndarray) -> np.ndarray:
+        ndeltas = flow_output.reshape(flow_output.shape[0], -1, 2)
+        deltas = ((ndeltas + 1.0) / 2.0) * (self.action_max - self.action_min) + self.action_min
+        return np.cumsum(deltas, axis=1).astype(np.float32, copy=False)
+
+    def sample_actions(
+        self,
+        obs_cond: np.ndarray,
+        *,
+        num_samples: int = 8,
+        k_steps: Optional[int] = None,
+        initial_noise: Optional[np.ndarray] = None,
+        rng: Optional[np.random.Generator] = None,
+    ) -> np.ndarray:
+        n = max(1, int(num_samples))
+        cond = np.repeat(obs_cond, n, axis=0).astype(np.float32, copy=False)
+        if initial_noise is not None:
+            x = np.asarray(initial_noise, dtype=np.float32).copy()
+        elif rng is not None:
+            x = rng.standard_normal(size=(n, self.len_traj_pred, 2)).astype(np.float32)
+        else:
+            x = np.random.randn(n, self.len_traj_pred, 2).astype(np.float32)
+
+        steps = max(1, int(k_steps if k_steps is not None else self.k_steps))
+        grid_points = 2 if steps == 1 else steps
+        ts = np.linspace(0.0, 1.0, grid_points, dtype=np.float32)
+
+        for i in range(grid_points - 1):
+            t_curr = float(ts[i])
+            dt = np.float32(ts[i + 1] - ts[i])
+            vel = self.predict_velocity(x, t_curr, cond)
+            x = (x + dt * vel).astype(np.float32, copy=False)
+
+        return self._flow_to_actions(x)
+
+    def predict_tensors(
+        self,
+        obs_tensor: np.ndarray,
+        goal_tensor: np.ndarray,
+        *,
+        num_samples: int = 8,
+        goal_mask: int = 0,
+        k_steps: Optional[int] = None,
+        initial_noise: Optional[np.ndarray] = None,
+        rng: Optional[np.random.Generator] = None,
+    ) -> LocalPlannerPrediction:
+        obs_cond, dist = self.encode_vision(obs_tensor, goal_tensor, goal_mask=goal_mask)
+        actions = self.sample_actions(
+            obs_cond,
+            num_samples=num_samples,
+            k_steps=k_steps,
+            initial_noise=initial_noise,
+            rng=rng,
+        )
+        return LocalPlannerPrediction(actions=actions, distance=dist, raw_actions=actions)
+
+    def predict(
+        self,
+        obs_images: Sequence[Image.Image],
+        goal_image: Optional[Image.Image] = None,
+        *,
+        num_samples: int = 8,
+        goal_mask: int = 0,
+        k_steps: Optional[int] = None,
+        rng: Optional[np.random.Generator] = None,
+    ) -> LocalPlannerPrediction:
+        expected = self.context_size + 1
+        if len(obs_images) != expected:
+            raise ValueError(f"FlowNav expects {expected} context images, got {len(obs_images)}")
+        obs_tensor = _preprocess_pil_stack(obs_images, self.image_size, self.mean, self.std)
+        if goal_image is None:
+            goal_tensor = obs_tensor[:, -3:, :, :]
+        else:
+            goal_tensor = _preprocess_pil_stack([goal_image], self.image_size, self.mean, self.std)
+        return self.predict_tensors(
+            obs_tensor,
+            goal_tensor,
+            num_samples=num_samples,
+            goal_mask=goal_mask,
+            k_steps=k_steps,
+            rng=rng,
+        )
+
+
+def _resolve_pytorch_checkpoint_and_config(
+    model_path_or_name: Union[str, Path],
+    *,
+    checkpoint_path: Optional[Union[str, Path]] = None,
+    model_config_path: Optional[Union[str, Path]] = None,
+    checkpoints_dir: Optional[Union[str, Path]] = None,
+    config_dir: Optional[Union[str, Path]] = None,
+) -> Tuple[str, Path, Dict[str, Any]]:
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[1]
+    raw_name = str(model_path_or_name).strip()
+    canonical_name = MODEL_NAME_ALIASES.get(raw_name.lower(), raw_name)
+
+    # Search roots for checkpoints/ and config/
+    ckpt_roots: List[Path] = []
+    for candidate in (
+        checkpoints_dir,
+        os.environ.get("ULVN_CHECKPOINTS_DIR", "").strip() or None,
+        Path.cwd() / "checkpoints",
+        Path.cwd().parent / "checkpoints",
+        repo_root / "checkpoints",
+    ):
+        if candidate is not None:
+            p = Path(candidate)
+            if p not in ckpt_roots:
+                ckpt_roots.append(p)
+
+    cfg_roots: List[Path] = []
+    for candidate in (
+        config_dir,
+        os.environ.get("ULVN_CONFIG_DIR", "").strip() or None,
+        Path.cwd() / "config",
+        Path.cwd().parent / "config",
+        repo_root / "config",
+    ):
+        if candidate is not None:
+            p = Path(candidate)
+            if p not in cfg_roots:
+                cfg_roots.append(p)
+
+    explicit_ckpt_str = str(checkpoint_path or os.environ.get("ULVN_LOCAL_PLANNER_CKPT_PATH", "")).strip()
+    explicit_cfg_str = str(model_config_path or os.environ.get("ULVN_LOCAL_PLANNER_CONFIG_PATH", "")).strip()
+
+    # Allow passing a .pth path directly as model_path_or_name
+    if not explicit_ckpt_str and raw_name.endswith((".pth", ".pt", ".ckpt")):
+        explicit_ckpt_str = raw_name
+        stem = Path(raw_name).stem.lower()
+        canonical_name = MODEL_NAME_ALIASES.get(stem, stem)
+
+    resolved_cfg: Optional[Dict[str, Any]] = None
+    resolved_ckpt: Optional[Path] = None
+
+    if explicit_cfg_str:
+        cfg_file = Path(explicit_cfg_str)
+        if not cfg_file.is_file():
+            raise FileNotFoundError(f"Local planner model config file not found: {cfg_file}")
+        resolved_cfg = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
+
+    if explicit_ckpt_str:
+        ckpt_file = Path(explicit_ckpt_str)
+        if not ckpt_file.is_file():
+            raise FileNotFoundError(f"Local planner PyTorch checkpoint not found: {ckpt_file}")
+        resolved_ckpt = ckpt_file.resolve()
+
+    # Check config/models.yaml if present and either ckpt or cfg is still unresolved
+    if resolved_cfg is None or resolved_ckpt is None:
+        from inference_utils.common import load_config
+
+        for c_root in cfg_roots:
+            models_yaml = c_root / "models.yaml"
+            if models_yaml.is_file():
+                for key in (raw_name, canonical_name):
+                    try:
+                        m_cfg, m_ckpt = load_config(key, str(models_yaml))
+                        if resolved_cfg is None:
+                            resolved_cfg = m_cfg
+                        if resolved_ckpt is None and Path(m_ckpt).is_file():
+                            resolved_ckpt = Path(m_ckpt).resolve()
+                        break
+                    except KeyError:
+                        continue
+
+    # Fall back to built-in model registry specs (vint_ulvn, nomad_ulvn, vint_original, nomad_original, flownav_original)
+    spec = PYTORCH_MODEL_SPECS.get(canonical_name)
+    if spec is not None:
+        _arch, ckpt_rels, cfg_rel = spec
+        if resolved_cfg is None:
+            for c_root in cfg_roots:
+                cand_cfg = c_root / cfg_rel
+                if cand_cfg.is_file():
+                    resolved_cfg = yaml.safe_load(cand_cfg.read_text(encoding="utf-8")) or {}
+                    break
+        if resolved_ckpt is None:
+            searched_ckpts: List[Path] = []
+            for k_root in ckpt_roots:
+                for rel in ckpt_rels:
+                    cand_ckpt = k_root / rel
+                    searched_ckpts.append(cand_ckpt)
+                    if cand_ckpt.is_file():
+                        resolved_ckpt = cand_ckpt.resolve()
+                        break
+                if resolved_ckpt is not None:
+                    break
+            if resolved_ckpt is None:
+                raise FileNotFoundError(
+                    f"PyTorch checkpoint for {canonical_name!r} not found. "
+                    f"Searched: {[str(p) for p in searched_ckpts]}"
+                )
+
+    if resolved_cfg is None:
+        raise FileNotFoundError(
+            f"Could not resolve model config YAML for {model_path_or_name!r}. "
+            "Pass model_config_path / ULVN_LOCAL_PLANNER_CONFIG_PATH or use a known model_name."
+        )
+    if resolved_ckpt is None:
+        raise FileNotFoundError(
+            f"Could not resolve PyTorch checkpoint (.pth) for {model_path_or_name!r}. "
+            "Pass checkpoint_path / ULVN_LOCAL_PLANNER_CKPT_PATH or place checkpoint under checkpoints/."
+        )
+
+    return canonical_name, resolved_ckpt, resolved_cfg
+
+
+class PytorchLocalPlannerRuntime:
+    """Lazy vanilla PyTorch local planner runtime supporting ViNT, NoMaD, and FlowNav."""
+
+    def __init__(
+        self,
+        model_path_or_name: Union[str, Path],
+        *,
+        backend: str = "pytorch",
+        device_id: int = 0,
+        checkpoint_path: Optional[Union[str, Path]] = None,
+        model_config_path: Optional[Union[str, Path]] = None,
+        checkpoints_dir: Optional[Union[str, Path]] = None,
+        config_dir: Optional[Union[str, Path]] = None,
+        scheduler_type: Optional[str] = None,
+        num_inference_steps: Optional[int] = None,
+        k_steps: Optional[int] = None,
+        default_num_samples: int = 8,
+        warmup: bool = True,
+    ) -> None:
+        import torch
+        from inference_utils import MODEL_REGISTRY
+
+        canonical_name, ckpt_file, cfg = _resolve_pytorch_checkpoint_and_config(
+            model_path_or_name,
+            checkpoint_path=checkpoint_path,
+            model_config_path=model_config_path,
+            checkpoints_dir=checkpoints_dir,
+            config_dir=config_dir,
+        )
+
+        req = backend.strip().lower()
+        if req == "pytorch_cpu":
+            device = torch.device("cpu")
+        elif req == "pytorch_cuda":
+            if not torch.cuda.is_available():
+                raise RuntimeError("pytorch_cuda backend requested, but torch.cuda.is_available() is False.")
+            device = torch.device(f"cuda:{int(device_id)}")
+        else:
+            device = torch.device(f"cuda:{int(device_id)}" if torch.cuda.is_available() else "cpu")
+
+        cfg = dict(cfg)
+        cfg["device"] = device
+        if scheduler_type:
+            cfg["scheduler_type"] = str(scheduler_type)
+        if num_inference_steps is not None and int(num_inference_steps) > 0:
+            cfg["num_inference_steps"] = int(num_inference_steps)
+        effective_k_steps = k_steps if (k_steps is not None and int(k_steps) > 0) else num_inference_steps
+        if effective_k_steps is not None and int(effective_k_steps) > 0:
+            cfg["k_steps"] = int(effective_k_steps)
+
+        model_type = str(cfg.get("model_type", "")).strip().lower()
+        if model_type not in MODEL_REGISTRY:
+            raise ValueError(
+                f"Unsupported PyTorch local planner model_type={model_type!r} for {canonical_name!r}; "
+                f"expected one of {sorted(MODEL_REGISTRY)}"
+            )
+
+        trainer_cls = MODEL_REGISTRY[model_type]
+        self._torch = torch
+        self.trainer = trainer_cls(config=cfg, checkpoint_path=str(ckpt_file))
+        if self.trainer.checkpoint_missing_keys or self.trainer.checkpoint_unexpected_keys:
+            raise RuntimeError(
+                f"Checkpoint key mismatch for {canonical_name} ({ckpt_file}): "
+                f"missing={self.trainer.checkpoint_missing_keys[:8]}, "
+                f"unexpected={self.trainer.checkpoint_unexpected_keys[:8]}"
+            )
+
+        self.checkpoint_path = ckpt_file
+        self.device = device
+        self.model_name = canonical_name
+        self.model_type = model_type
+        img_sz = cfg.get("image_size", [96, 96])
+        self.image_size: Tuple[int, int] = (int(img_sz[0]), int(img_sz[1]))  # (W, H)
+        self.context_size: int = int(cfg["context_size"])
+        self.len_traj_pred: int = int(cfg["len_traj_pred"])
+        self.learn_angle: bool = bool(cfg.get("learn_angle", False))
+        self.normalize: bool = bool(cfg.get("normalize", True))
+        self.frame_rate: float = float(cfg.get("frame_rate", 4.0))
+        self.k_steps: int = int(cfg.get("k_steps", 10))
+        self.mean = IMAGENET_MEAN
+        self.std = IMAGENET_STD
+        self.active_provider = f"PyTorchCUDA ({device})" if device.type == "cuda" else "PyTorchCPU"
+
+        if warmup:
+            w, h = self.image_size
+            obs_dummy = np.zeros((1, 3 * (self.context_size + 1), h, w), dtype=np.float32)
+            goal_dummy = np.zeros((1, 3, h, w), dtype=np.float32)
+            self.predict_tensors(obs_dummy, goal_dummy, num_samples=max(1, int(default_num_samples)))
+
+    def predict_tensors(
+        self,
+        obs_tensor: np.ndarray,
+        goal_tensor: np.ndarray,
+        *,
+        num_samples: int = 8,
+        goal_mask: int = 0,
+        k_steps: Optional[int] = None,
+    ) -> LocalPlannerPrediction:
+        torch = self._torch
+        obs_t = torch.from_numpy(np.ascontiguousarray(obs_tensor, dtype=np.float32)).to(self.device)
+        goal_t = torch.from_numpy(np.ascontiguousarray(goal_tensor, dtype=np.float32)).to(self.device)
+        if self.model_type == "flownav":
+            actions, dist, raw = self.trainer.predict_with_distance(
+                obs_t,
+                goal_images=goal_t,
+                num_samples=max(1, int(num_samples)),
+                goal_mask=int(goal_mask),
+                k_steps=k_steps,
+            )
+        else:
+            actions, dist, raw = self.trainer.predict_with_distance(
+                obs_t,
+                goal_images=goal_t,
+                num_samples=max(1, int(num_samples)),
+                goal_mask=int(goal_mask),
+            )
+        return LocalPlannerPrediction(actions=actions, distance=dist, raw_actions=raw)
+
+    def predict(
+        self,
+        obs_images: Sequence[Image.Image],
+        goal_image: Optional[Image.Image] = None,
+        *,
+        num_samples: int = 8,
+        goal_mask: int = 0,
+        k_steps: Optional[int] = None,
+        rng: Optional[np.random.Generator] = None,
+    ) -> LocalPlannerPrediction:
+        del rng
+        expected = self.context_size + 1
+        if len(obs_images) != expected:
+            raise ValueError(f"{self.model_name} expects {expected} context images, got {len(obs_images)}")
+        obs_tensor = _preprocess_pil_stack(obs_images, self.image_size, self.mean, self.std)
+        if goal_image is None:
+            goal_tensor = obs_tensor[:, -3:, :, :]
+        else:
+            goal_tensor = _preprocess_pil_stack([goal_image], self.image_size, self.mean, self.std)
+        return self.predict_tensors(
+            obs_tensor,
+            goal_tensor,
+            num_samples=num_samples,
+            goal_mask=goal_mask,
+            k_steps=k_steps,
+        )
+
+
 def load_local_planner_runtime(
     model_path_or_name: Union[str, Path],
     *,
@@ -605,10 +1108,32 @@ def load_local_planner_runtime(
     trt_cache_dir: Optional[Union[str, Path]] = None,
     scheduler_type: Optional[str] = None,
     num_inference_steps: Optional[int] = None,
+    k_steps: Optional[int] = None,
+    checkpoint_path: Optional[Union[str, Path]] = None,
+    model_config_path: Optional[Union[str, Path]] = None,
+    checkpoints_dir: Optional[Union[str, Path]] = None,
+    config_dir: Optional[Union[str, Path]] = None,
     default_num_samples: int = 8,
     warmup: bool = True,
-) -> Union[OnnxViNTRuntime, OnnxNoMaDRuntime]:
-    """Load an ONNX/TensorRT ViNT or NoMaD local planner runtime from a manifest or model name."""
+) -> Union[OnnxViNTRuntime, OnnxNoMaDRuntime, OnnxFlowNavRuntime, PytorchLocalPlannerRuntime]:
+    """Load an ONNX/TensorRT or vanilla PyTorch local planner runtime (ViNT, NoMaD, or FlowNav)."""
+
+    req = backend.strip().lower()
+    if req in ("pytorch", "torch", "pytorch_cuda", "pytorch_cpu"):
+        return PytorchLocalPlannerRuntime(
+            model_path_or_name,
+            backend=req,
+            device_id=device_id,
+            checkpoint_path=checkpoint_path,
+            model_config_path=model_config_path,
+            checkpoints_dir=checkpoints_dir,
+            config_dir=config_dir,
+            scheduler_type=scheduler_type,
+            num_inference_steps=num_inference_steps,
+            k_steps=k_steps,
+            default_num_samples=default_num_samples,
+            warmup=warmup,
+        )
 
     manifest_path, sidecar = _resolve_manifest(model_path_or_name, models_dir=models_dir)
     model_type = str(sidecar.get("model_type", "")).lower()
@@ -630,6 +1155,18 @@ def load_local_planner_runtime(
             trt_cache_dir=trt_cache_dir,
             scheduler_type=scheduler_type,
             num_inference_steps=num_inference_steps,
+            default_num_samples=default_num_samples,
+            warmup=warmup,
+        )
+    if model_type == "flownav":
+        effective_k_steps = k_steps if (k_steps is not None and int(k_steps) > 0) else num_inference_steps
+        return OnnxFlowNavRuntime(
+            manifest_path,
+            backend=backend,
+            device_id=device_id,
+            fp16=fp16,
+            trt_cache_dir=trt_cache_dir,
+            k_steps=effective_k_steps,
             default_num_samples=default_num_samples,
             warmup=warmup,
         )

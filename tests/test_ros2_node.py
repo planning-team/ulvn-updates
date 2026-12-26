@@ -22,6 +22,7 @@ ROS2_PKG_ROOT = Path(__file__).resolve().parents[1] / "ros2" / "src" / "ulvn_ros
 if str(ROS2_PKG_ROOT) not in sys.path:
     sys.path.insert(0, str(ROS2_PKG_ROOT))
 
+from ulvn_ros2.flownav_planner_node import UlvnFlowNavPlannerNode  # noqa: E402
 from ulvn_ros2.image_utils import make_thumbnail_pil, pil_to_ros_image, ros_image_to_pil  # noqa: E402
 from ulvn_ros2.local_planner_node import UlvnLocalPlannerNode  # noqa: E402
 from ulvn_ros2.pd_controller_node import UlvnPDControllerNode  # noqa: E402
@@ -333,26 +334,96 @@ def test_local_planner_node_topic_mode(monkeypatch) -> None:
         rclpy.shutdown()
 
 
+def test_flownav_planner_node_dedicated_entrypoint(tmp_path: Path, monkeypatch) -> None:
+    from std_msgs.msg import Float32, Float32MultiArray
+
+    topo_path = _build_synthetic_topograph(tmp_path)
+    monkeypatch.setenv("ULVN_TOPOGRAPH_PATH", str(topo_path))
+    monkeypatch.delenv("ULVN_LOCAL_PLANNER_MODEL", raising=False)
+    monkeypatch.delenv("ULVN_FLOWNAV_MODEL", raising=False)
+    monkeypatch.setenv("ULVN_FLOWNAV_K_STEPS", "6")
+
+    stub = _StubLocalPlannerRuntime(model_type="flownav", context_size=3, len_traj_pred=8)
+    called_kwargs = {}
+
+    def _fake_loader(model_target, **kwargs):
+        called_kwargs["model_target"] = model_target
+        called_kwargs.update(kwargs)
+        return stub
+
+    rclpy.init()
+    try:
+        with patch("ulvn_ros2.local_planner_node.load_local_planner_runtime", side_effect=_fake_loader):
+            flownav_node = UlvnFlowNavPlannerNode()
+
+        assert flownav_node.get_name() == "ulvn_flownav_planner_node"
+        assert called_kwargs["model_target"] == "flownav_original"
+        assert called_kwargs["k_steps"] == 6
+
+        waypoints = []
+        dists = []
+        sub_node = rclpy.create_node("test_flownav_sub")
+        sub_node.create_subscription(Float32MultiArray, "/ulvn/waypoint", lambda m: waypoints.append(list(m.data)), 10)
+        sub_node.create_subscription(Float32, "/ulvn/predicted_distance", lambda m: dists.append(float(m.data)), 10)
+
+        for _ in range(5):
+            rclpy.spin_once(flownav_node, timeout_sec=0.02)
+            rclpy.spin_once(sub_node, timeout_sec=0.02)
+
+        stamp = sub_node.get_clock().now().to_msg()
+        flownav_node._on_subgoal_name(String(data="000000.jpg"))
+        for _ in range(4):
+            flownav_node._on_image(pil_to_ros_image(Image.new("RGB", (320, 240), (15, 25, 35)), stamp))
+            flownav_node._on_timer()
+
+        for _ in range(20):
+            rclpy.spin_once(sub_node, timeout_sec=0.05)
+            if waypoints and dists:
+                break
+
+        assert len(waypoints) >= 1
+        assert waypoints[-1][0] == pytest.approx(2.0 * 4 * (0.3 / 4.0), rel=0.05)
+        assert dists[-1] == pytest.approx(3.5)
+
+        sub_node.destroy_node()
+        flownav_node.destroy_node()
+    finally:
+        rclpy.shutdown()
+
+
 @pytest.mark.parametrize(
-    ("model_name", "subgoal_mode"),
+    ("model_name", "subgoal_mode", "use_flownav_node"),
     [
-        ("nomad_ulvn", "topograph"),
-        ("vint_ulvn", "topic"),
-        ("nomad_original", "topograph"),
-        ("vint_original", "topic"),
+        ("nomad_ulvn", "topograph", False),
+        ("vint_ulvn", "topic", False),
+        ("nomad_original", "topograph", False),
+        ("vint_original", "topic", False),
+        ("flownav_original", "topograph", True),
     ],
 )
-def test_local_planner_node_real_tensorrt_in_pixi(model_name: str, subgoal_mode: str, monkeypatch) -> None:
-    """End-to-end ROS 2 test running real TensorRT ViNT/NoMaD models inside Pixi (zero PyTorch)."""
+def test_local_planner_node_real_tensorrt_in_pixi(
+    model_name: str,
+    subgoal_mode: str,
+    use_flownav_node: bool,
+    monkeypatch,
+) -> None:
+    """End-to-end ROS 2 test running real TensorRT ViNT/NoMaD/FlowNav models inside Pixi."""
     from std_msgs.msg import Float32, Float32MultiArray
     from ulvn_core.topograph import TopographReader
 
     repo_root = Path(__file__).resolve().parents[1]
-    topo_path = repo_root / "outputs" / "tennis_gate.topograph"
     models_dir = repo_root / "models"
     trt_cache = repo_root / "cache" / "trt"
-    if not topo_path.is_file() or not (models_dir / f"{model_name}.onnx.json").is_file():
-        pytest.skip("Real .topograph or exported local planner ONNX model not present")
+    if not (models_dir / f"{model_name}.onnx.json").is_file():
+        pytest.skip(f"Exported local planner ONNX model not present: {model_name}")
+
+    topo_path = repo_root / "outputs" / "tennis_gate.topograph"
+    tmp_dir_obj = None
+    if not topo_path.is_file():
+        import tempfile
+
+        tmp_dir_obj = tempfile.TemporaryDirectory()
+        topo_path = _build_synthetic_topograph(Path(tmp_dir_obj.name))
 
     import onnxruntime as ort
     from ulvn_core.vpr_runtime import prepare_ort_cuda_trt_env
@@ -371,16 +442,15 @@ def test_local_planner_node_real_tensorrt_in_pixi(model_name: str, subgoal_mode:
     else:
         monkeypatch.delenv("ULVN_TOPOGRAPH_PATH", raising=False)
 
-    # Grab real frames from .topograph for realistic inference inputs
     reader = TopographReader(topo_path)
-    frames = [reader.get_pil_image(i) for i in range(7)]
-    subgoal_name = reader.image_names[5]
-    subgoal_img = frames[5]
+    frames = [reader.get_pil_image(i % reader.node_count) for i in range(7)]
+    subgoal_name = reader.image_names[min(2, reader.node_count - 1)]
+    subgoal_img = frames[min(2, len(frames) - 1)]
     reader.close()
 
     rclpy.init()
     try:
-        local_node = UlvnLocalPlannerNode()
+        local_node = UlvnFlowNavPlannerNode() if use_flownav_node else UlvnLocalPlannerNode()
         assert "TensorrtExecutionProvider" in local_node.runtime.active_provider
 
         waypoints = []
@@ -398,6 +468,85 @@ def test_local_planner_node_real_tensorrt_in_pixi(model_name: str, subgoal_mode:
             local_node._on_subgoal_name(String(data=subgoal_name))
         else:
             local_node._on_subgoal_image(pil_to_ros_image(subgoal_img, stamp))
+
+        needed = local_node.runtime.context_size + 1
+        for i in range(needed):
+            local_node._on_image(pil_to_ros_image(frames[i], stamp))
+            local_node._on_timer()
+
+        for _ in range(20):
+            rclpy.spin_once(sub_node, timeout_sec=0.05)
+            if waypoints and dists:
+                break
+
+        assert len(waypoints) >= 1
+        assert len(waypoints[-1]) == 2
+        assert all(np.isfinite(v) for v in waypoints[-1])
+        assert np.isfinite(dists[-1])
+
+        sub_node.destroy_node()
+        local_node.destroy_node()
+    finally:
+        rclpy.shutdown()
+        if tmp_dir_obj is not None:
+            tmp_dir_obj.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("model_name", "ckpt_rel", "use_flownav_node"),
+    [
+        ("vint_original", "checkpoints/original/vint.pth", False),
+        ("nomad_original", "checkpoints/original/nomad.pth", False),
+        ("flownav_original", "checkpoints/original/flownav.pth", True),
+    ],
+)
+def test_local_planner_node_real_pytorch_in_pixi(
+    model_name: str,
+    ckpt_rel: str,
+    use_flownav_node: bool,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """End-to-end ROS 2 test running real vanilla PyTorch ViNT/NoMaD/FlowNav models inside Pixi."""
+    pytest.importorskip("torch")
+    from std_msgs.msg import Float32, Float32MultiArray
+    from ulvn_core.topograph import TopographReader
+
+    repo_root = Path(__file__).resolve().parents[1]
+    ckpt_path = repo_root / ckpt_rel
+    if not ckpt_path.is_file():
+        pytest.skip(f"Checkpoint not present: {ckpt_path}")
+
+    topo_path = _build_synthetic_topograph(tmp_path)
+    monkeypatch.setenv("ULVN_LOCAL_PLANNER_MODEL", model_name)
+    monkeypatch.setenv("ULVN_CHECKPOINTS_DIR", str(repo_root / "checkpoints"))
+    monkeypatch.setenv("ULVN_INFERENCE_BACKEND", "pytorch")
+    monkeypatch.setenv("ULVN_SUBGOAL_INPUT_MODE", "topograph")
+    monkeypatch.setenv("ULVN_TOPOGRAPH_PATH", str(topo_path))
+
+    reader = TopographReader(topo_path)
+    frames = [reader.get_pil_image(i % reader.node_count) for i in range(7)]
+    subgoal_name = reader.image_names[2]
+    reader.close()
+
+    rclpy.init()
+    try:
+        local_node = UlvnFlowNavPlannerNode() if use_flownav_node else UlvnLocalPlannerNode()
+        assert local_node.runtime.active_provider.startswith("PyTorch")
+        assert local_node.runtime.model_name == model_name
+
+        waypoints = []
+        dists = []
+        sub_node = rclpy.create_node(f"test_real_pt_sub_{model_name}")
+        sub_node.create_subscription(Float32MultiArray, "/ulvn/waypoint", lambda m: waypoints.append(list(m.data)), 10)
+        sub_node.create_subscription(Float32, "/ulvn/predicted_distance", lambda m: dists.append(float(m.data)), 10)
+
+        for _ in range(5):
+            rclpy.spin_once(local_node, timeout_sec=0.02)
+            rclpy.spin_once(sub_node, timeout_sec=0.02)
+
+        stamp = sub_node.get_clock().now().to_msg()
+        local_node._on_subgoal_name(String(data=subgoal_name))
 
         needed = local_node.runtime.context_size + 1
         for i in range(needed):

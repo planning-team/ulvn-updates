@@ -3,6 +3,9 @@ ulvn_local_planner_node:
     model_name: "nomad_ulvn"
     onnx_model_path: ""
     models_dir: ""
+    checkpoint_path: ""
+    model_config_path: ""
+    checkpoints_dir: ""
     trt_cache_dir: ""
     inference_backend: "auto"
     trt_fp16: false
@@ -10,6 +13,7 @@ ulvn_local_planner_node:
     num_samples: 8
     scheduler_type: ""
     num_inference_steps: 0
+    k_steps: 0
     subgoal_input_mode: "topograph"
     topograph_path: ""
     image_topic: "/camera/image_raw"

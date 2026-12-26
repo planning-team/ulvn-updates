@@ -35,8 +35,8 @@ ULVN builds a navigable topological graph directly from unordered RGB images,
 then performs vision-only localization, planning, and dynamic replanning without
 odometry, depth, LiDAR, or temporal capture priors.
 
-> **Modernized Deployment Stack (`uv`, `pixi`, `.topograph`, Web UI, ONNX/TensorRT, ROS 2, Rootless Docker):**
-> See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for the updated infrastructure, single-file `.topograph` maps, mapping Web UI, PyTorch-free ONNX/TensorRT VPR + ViNT/NoMaD local-planner runtimes, ROS 2 PD velocity controller (`ulvn_pd_controller`), and ROS 2 / Docker launch instructions.
+> **Modernized Deployment Stack (`uv`, `pixi`, `.topograph`, Web UI, ONNX/TensorRT & Vanilla PyTorch, FlowNav, ROS 2, Rootless Docker):**
+> See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for the updated infrastructure, single-file `.topograph` maps, mapping Web UI, ONNX/TensorRT and vanilla PyTorch local-planner runtimes for **ViNT, NoMaD, and FlowNav** (`ulvn_local_planner` & `ulvn_flownav_planner`), ROS 2 PD velocity controller (`ulvn_pd_controller`), and ROS 2 / Docker launch instructions.
 
 ---
 
@@ -50,8 +50,8 @@ landmarks. It is organized around these components:
   offline navigation demos.
 - `isaacsim_pipeline/`: IsaacSim data-collection scripts for occupancy maps,
   passable-area maps, skeleton samples, and image capture.
-- `inference_utils/`, `vint_train/`, `diffusion_policy/`: ViNT and NoMaD
-  inference code used by the ROS local planner.
+- `inference_utils/`, `vint_train/`, `diffusion_policy/`: ViNT, NoMaD, and FlowNav
+  inference code used by the ROS local planners.
 - `BPL & BASS/`: belief propagation localization (BPL), belief-aware subgoal
   search (BASS), and a ROS local planner interface.
 
@@ -139,10 +139,10 @@ ROS packages such as `rospy`, `sensor_msgs`, `std_msgs`, and
 NoMaD checkpoints are distributed outside Git; place the released files under
 `checkpoints/ulvn/` and/or `checkpoints/original/` or update `config/models.yaml`.
 
-The example local-planner configs define both the ULVN-retrained and original ViNT/NoMaD model entries:
+The example local-planner configs define both the ULVN-retrained and original ViNT/NoMaD/FlowNav model entries:
 
 - `config/model_configs/nomad_ulvn.yaml` and `config/model_configs/vint_ulvn.yaml` for the ULVN checkpoints.
-- `config/model_configs/nomad_original.yaml` and `config/model_configs/vint_original.yaml` for the upstream `visualnav-transformer` checkpoints (aliased as `nomad` and `vint`).
+- `config/model_configs/nomad_original.yaml`, `config/model_configs/vint_original.yaml`, and `config/model_configs/flownav_original.yaml` for the upstream `visualnav-transformer` and `FlowNav` checkpoints (aliased as `nomad`, `vint`, and `flownav`).
 
 Copy `config/models.example.yaml` to `config/models.yaml`, then verify
 `ckpt_path` points to your checkpoint files under `checkpoints/`.
@@ -162,6 +162,7 @@ checkpoints, and SHA-256 checksum manifest from **Files and versions**.
 | ULVN ViNT checkpoint | `checkpoints/ulvn/vint_ulvn.pth` | ULVN access request above |
 | Original NoMaD checkpoint | `checkpoints/original/nomad.pth` | [visualnav-transformer](https://github.com/robodhruv/visualnav-transformer) |
 | Original ViNT checkpoint | `checkpoints/original/vint.pth` | [visualnav-transformer](https://github.com/robodhruv/visualnav-transformer) |
+| Original FlowNav checkpoint | `checkpoints/original/flownav.pth` | [FlowNav (`flownav_weights.pth`)](https://github.com/utkarsh-mishra-19/flownav) |
 
 Use the official links or loaders below to prepare third-party checkpoints.
 

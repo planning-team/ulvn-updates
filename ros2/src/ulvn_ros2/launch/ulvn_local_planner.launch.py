@@ -21,7 +21,7 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "model_name",
                 default_value=os.environ.get("ULVN_LOCAL_PLANNER_MODEL", "nomad_ulvn"),
-                description="Local planner model (nomad_ulvn | vint_ulvn | nomad_original | vint_original | nomad | vint).",
+                description="Local planner model (nomad_ulvn | vint_ulvn | nomad_original | vint_original | flownav_original | nomad | vint | flownav).",
             ),
             DeclareLaunchArgument(
                 "onnx_model_path",
@@ -34,6 +34,21 @@ def generate_launch_description():
                 description="Directory containing exported ONNX models.",
             ),
             DeclareLaunchArgument(
+                "checkpoint_path",
+                default_value=os.environ.get("ULVN_LOCAL_PLANNER_CKPT_PATH", ""),
+                description="Optional explicit PyTorch .pth checkpoint path (used when inference_backend=pytorch).",
+            ),
+            DeclareLaunchArgument(
+                "model_config_path",
+                default_value=os.environ.get("ULVN_LOCAL_PLANNER_CONFIG_PATH", ""),
+                description="Optional explicit YAML model config path (used when inference_backend=pytorch).",
+            ),
+            DeclareLaunchArgument(
+                "checkpoints_dir",
+                default_value=os.environ.get("ULVN_CHECKPOINTS_DIR", ""),
+                description="Directory containing PyTorch checkpoints (ulvn/ and original/) when inference_backend=pytorch.",
+            ),
+            DeclareLaunchArgument(
                 "trt_cache_dir",
                 default_value=os.environ.get("ULVN_TRT_CACHE_DIR", ""),
                 description="Directory for persistent TensorRT engine/timing caches.",
@@ -41,7 +56,7 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "inference_backend",
                 default_value=os.environ.get("ULVN_INFERENCE_BACKEND", "auto"),
-                description="Inference backend (auto|tensorrt|cuda|cpu).",
+                description="Inference backend (auto|tensorrt|cuda|cpu|pytorch|pytorch_cuda|pytorch_cpu).",
             ),
             DeclareLaunchArgument(
                 "trt_fp16",
@@ -66,7 +81,12 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "num_samples",
                 default_value=os.environ.get("ULVN_LOCAL_PLANNER_NUM_SAMPLES", "8"),
-                description="Number of diffusion trajectory samples (NoMaD).",
+                description="Number of trajectory samples (NoMaD / FlowNav).",
+            ),
+            DeclareLaunchArgument(
+                "k_steps",
+                default_value=os.environ.get("ULVN_FLOWNAV_K_STEPS", "0"),
+                description="FlowNav Euler ODE time-grid steps (0 uses model default 10).",
             ),
             DeclareLaunchArgument(
                 "max_v",
@@ -89,6 +109,9 @@ def generate_launch_description():
                         "model_name": LaunchConfiguration("model_name"),
                         "onnx_model_path": LaunchConfiguration("onnx_model_path"),
                         "models_dir": LaunchConfiguration("models_dir"),
+                        "checkpoint_path": LaunchConfiguration("checkpoint_path"),
+                        "model_config_path": LaunchConfiguration("model_config_path"),
+                        "checkpoints_dir": LaunchConfiguration("checkpoints_dir"),
                         "trt_cache_dir": LaunchConfiguration("trt_cache_dir"),
                         "inference_backend": LaunchConfiguration("inference_backend"),
                         "trt_fp16": ParameterValue(
@@ -99,6 +122,9 @@ def generate_launch_description():
                         "image_topic": LaunchConfiguration("image_topic"),
                         "num_samples": ParameterValue(
                             LaunchConfiguration("num_samples"), value_type=int
+                        ),
+                        "k_steps": ParameterValue(
+                            LaunchConfiguration("k_steps"), value_type=int
                         ),
                         "max_v": ParameterValue(
                             LaunchConfiguration("max_v"), value_type=float

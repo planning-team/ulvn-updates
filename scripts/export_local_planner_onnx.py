@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export ViNT and NoMaD local planner checkpoints to ONNX + sidecar JSON and verify on TensorRT."""
+"""Export ViNT, NoMaD, and FlowNav local planner checkpoints to ONNX + sidecar JSON and verify on TensorRT."""
 
 from __future__ import annotations
 
@@ -22,8 +22,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from inference_utils.vint_nomad import ACTION_STATS, InferenceNoMaDTrainer, InferenceViNTTrainer
-from ulvn_core.local_planner_runtime import OnnxNoMaDRuntime, OnnxViNTRuntime
+from inference_utils.vint_nomad import (
+    ACTION_STATS,
+    InferenceFlowNavTrainer,
+    InferenceNoMaDTrainer,
+    InferenceViNTTrainer,
+)
+from ulvn_core.local_planner_runtime import OnnxFlowNavRuntime, OnnxNoMaDRuntime, OnnxViNTRuntime
 
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
@@ -169,7 +174,7 @@ class OnnxFriendlyNoMaDVision(nn.Module):
 
 
 class OnnxFriendlyNoMaDNoisePred(nn.Module):
-    """ONNX/TRT-friendly wrapper for NoMaD ConditionalUnet1D."""
+    """ONNX/TRT-friendly wrapper for NoMaD / FlowNav ConditionalUnet1D."""
 
     def __init__(self, nomad_model: nn.Module) -> None:
         super().__init__()
@@ -182,6 +187,146 @@ class OnnxFriendlyNoMaDNoisePred(nn.Module):
         global_cond: torch.Tensor,
     ) -> torch.Tensor:
         return self.net(sample=sample, timestep=timestep, global_cond=global_cond)
+
+
+class OnnxFriendlyFlowNavVision(nn.Module):
+    """ONNX/TRT-friendly wrapper for FlowNav vision_encoder (EfficientNet + DINOv2 depth prior) + dist_pred_net."""
+
+    def __init__(self, flownav_model: nn.Module, image_size: Tuple[int, int]) -> None:
+        super().__init__()
+        _disable_memory_efficient_swish(flownav_model.vision_encoder)
+        self.ve = flownav_model.vision_encoder
+        self.dist_pred_net = flownav_model.dist_pred_net
+
+        w, h = int(image_size[0]), int(image_size[1])
+        pad_h, pad_w = h + 2, w + 2
+        patch_h, patch_w = self.ve.depth_encoder.patch_embed.patch_size
+        if pad_h % patch_h != 0 or pad_w % patch_w != 0:
+            raise ValueError(
+                f"Padded FlowNav depth input ({pad_h}x{pad_w}) must be divisible by DINOv2 patch size ({patch_h}x{patch_w})"
+            )
+        num_patches = (pad_h // patch_h) * (pad_w // patch_w)
+        embed_dim = int(self.ve.depth_encoder.embed_dim)
+
+        # Precompute static bicubic-interpolated DINOv2 positional embedding [1, 1 + num_patches, embed_dim]
+        # to eliminate dynamic fractional-scale bicubic Resize ops that TensorRT rejects or mis-rounds.
+        with torch.no_grad():
+            dummy_tokens = torch.zeros((1, 1 + num_patches, embed_dim), dtype=torch.float32)
+            static_dino_pos = self.ve.depth_encoder.interpolate_pos_encoding(dummy_tokens, pad_h, pad_w).detach().clone()
+        self.register_buffer("dino_pos_embed", static_dino_pos)
+
+        # Precompute exact static linear pooling matrix [num_patches, depth_pool_dim] matching AdaptiveAvgPool1d(64)
+        # on length 49 (upsampling adaptive pool is unsupported by ONNX AveragePool export, whereas MatMul is exact).
+        pool_out = int(self.ve.depth_pool_dim)
+        pool_mat = torch.zeros((num_patches, pool_out), dtype=torch.float32)
+        for i in range(pool_out):
+            start_idx = (i * num_patches) // pool_out
+            end_idx = ((i + 1) * num_patches + pool_out - 1) // pool_out
+            pool_mat[start_idx:end_idx, i] = 1.0 / float(end_idx - start_idx)
+        self.register_buffer("depth_pool_mat", pool_mat)
+
+        # Precompute float additive key-padding masks (0.0 for keep, -1e4 for masked) for 6-token sequence
+        seq_len = self.ve.context_size + 3
+        no_mask = torch.zeros((1, seq_len), dtype=torch.float32)
+        goal_mask = torch.zeros((1, seq_len), dtype=torch.float32)
+        goal_mask[:, -1] = -1e4
+        self.register_buffer("float_key_masks", torch.cat([no_mask, goal_mask], dim=0))
+
+        avg_no_mask = torch.ones((1, seq_len), dtype=torch.float32)
+        avg_goal_mask = torch.ones((1, seq_len), dtype=torch.float32)
+        avg_goal_mask[:, -1] = 0.0
+        # Preserve upstream FlowNav goal-masked scale factor ((context_size + 2) / (context_size + 1))
+        avg_goal_mask = avg_goal_mask * ((self.ve.context_size + 2) / (self.ve.context_size + 1))
+        self.register_buffer("avg_pool_masks", torch.cat([avg_no_mask, avg_goal_mask], dim=0))
+
+    def _encode_dino_depth(self, latest_obs: torch.Tensor) -> torch.Tensor:
+        ve = self.ve
+        dino = ve.depth_encoder
+        x = F.pad(latest_obs, (1, 1, 1, 1), mode="constant", value=0.0)
+        x = dino.patch_embed(x)
+        cls_tok = dino.cls_token.expand(x.shape[0], -1, -1)
+        x = torch.cat((cls_tok, x), dim=1) + self.dino_pos_embed
+        if dino.register_tokens is not None:
+            x = torch.cat((x[:, :1], dino.register_tokens.expand(x.shape[0], -1, -1), x[:, 1:]), dim=1)
+
+        target_block = int(ve.depth_layer_idx[-1])
+        for i, blk in enumerate(dino.blocks):
+            x = blk(x)
+            if i == target_block:
+                break
+
+        x_norm = dino.norm(x)
+        patch_tokens = x_norm[:, 1 + dino.num_register_tokens :]  # [B, num_patches, 384]
+        dpt_feat = patch_tokens.transpose(1, 2)  # [B, 384, num_patches]
+
+        if isinstance(ve.compress_depth_enc, nn.Identity):
+            depth_encoding = dpt_feat.flatten(start_dim=1)
+        else:
+            pooled = torch.matmul(dpt_feat, self.depth_pool_mat)  # [B, 384, 64]
+            flat = pooled.flatten(start_dim=1)
+            depth_encoding = ve.compress_depth_enc[2](flat)
+        if depth_encoding.ndim == 2:
+            depth_encoding = depth_encoding.unsqueeze(1)
+        return depth_encoding
+
+    def forward(
+        self,
+        obs_img: torch.Tensor,
+        goal_img: torch.Tensor,
+        input_goal_mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        ve = self.ve
+        latest_obs = obs_img[:, 3 * ve.context_size :, :, :]
+        obsgoal_img = torch.cat([latest_obs, goal_img], dim=1)
+        goal_encoding = ve.goal_encoder.extract_features(obsgoal_img)
+        goal_encoding = ve.goal_encoder._avg_pooling(goal_encoding)
+        if ve.goal_encoder._global_params.include_top:
+            goal_encoding = goal_encoding.flatten(start_dim=1)
+            goal_encoding = ve.goal_encoder._dropout(goal_encoding)
+        goal_encoding = ve.compress_goal_enc(goal_encoding)
+        if goal_encoding.ndim == 2:
+            goal_encoding = goal_encoding.unsqueeze(1)
+
+        depth_encoding = self._encode_dino_depth(latest_obs)
+
+        obs_parts = torch.split(obs_img, 3, dim=1)
+        obs_stack = torch.cat(obs_parts, dim=0)
+        obs_encoding = ve.obs_encoder.extract_features(obs_stack)
+        obs_encoding = ve.obs_encoder._avg_pooling(obs_encoding)
+        if ve.obs_encoder._global_params.include_top:
+            obs_encoding = obs_encoding.flatten(start_dim=1)
+            obs_encoding = ve.obs_encoder._dropout(obs_encoding)
+        obs_encoding = ve.compress_obs_enc(obs_encoding)
+        obs_encoding = obs_encoding.reshape((ve.context_size + 1, -1, ve.obs_encoding_size))
+        obs_encoding = torch.transpose(obs_encoding, 0, 1)
+
+        tokens = torch.cat((obs_encoding, depth_encoding, goal_encoding), dim=1)
+        tokens = ve.positional_encoding(tokens)
+
+        key_pad = torch.index_select(self.float_key_masks, 0, input_goal_mask.long())
+        seq_len = tokens.shape[1]
+        for layer in ve.sa_encoder.layers:
+            nhead = layer.self_attn.num_heads
+            attn_mask = key_pad.unsqueeze(1).expand(-1, seq_len, -1)
+            attn_mask = attn_mask.unsqueeze(1).expand(-1, nhead, -1, -1).reshape(-1, seq_len, seq_len)
+            normed = layer.norm1(tokens)
+            attn_out, _ = layer.self_attn(
+                normed,
+                normed,
+                normed,
+                attn_mask=attn_mask,
+                need_weights=False,
+            )
+            tokens = tokens + attn_out
+            tokens = tokens + layer._ff_block(layer.norm2(tokens))
+        if ve.sa_encoder.norm is not None:
+            tokens = ve.sa_encoder.norm(tokens)
+
+        avg_mask = torch.index_select(self.avg_pool_masks, 0, input_goal_mask.long()).unsqueeze(-1)
+        tokens = tokens * avg_mask
+        obs_cond = torch.mean(tokens, dim=1)
+        dist_pred = self.dist_pred_net(obs_cond)
+        return obs_cond, dist_pred
 
 
 def _sha256_file(path: Path) -> str:
@@ -404,6 +549,139 @@ def export_nomad_onnx(
 
     if verify_images is not None:
         verify_nomad_export(
+            trainer=trainer,
+            manifest_path=manifest_path,
+            image_paths=list(verify_images),
+            verify_trt=verify_trt,
+            verify_trt_fp16=verify_trt_fp16,
+        )
+
+    return manifest_path
+
+
+def export_flownav_onnx(
+    *,
+    checkpoint_path: Path,
+    config_path: Path,
+    output_dir: Path,
+    model_name: str = "flownav_original",
+    opset: int = 17,
+    verify_images: Optional[Sequence[Path]] = None,
+    verify_trt: bool = True,
+    verify_trt_fp16: bool = False,
+) -> Path:
+    import onnx
+
+    config = _load_yaml(config_path)
+    config["device"] = torch.device("cpu")
+    trainer = InferenceFlowNavTrainer(config=config, checkpoint_path=str(checkpoint_path))
+    if trainer.checkpoint_missing_keys or trainer.checkpoint_unexpected_keys:
+        raise RuntimeError(
+            f"FlowNav checkpoint key mismatch: missing={trainer.checkpoint_missing_keys}, "
+            f"unexpected={trainer.checkpoint_unexpected_keys}"
+        )
+
+    w, h = int(config["image_size"][0]), int(config["image_size"][1])
+    ctx = int(config["context_size"])
+    len_traj = int(config["len_traj_pred"])
+    enc_dim = int(config["encoding_size"])
+
+    vision_mod = OnnxFriendlyFlowNavVision(trainer.model, image_size=(w, h)).eval()
+    noise_mod = OnnxFriendlyNoMaDNoisePred(trainer.model).eval()
+
+    obs_dummy = torch.randn(1, 3 * (ctx + 1), h, w, dtype=torch.float32)
+    goal_dummy = torch.randn(1, 3, h, w, dtype=torch.float32)
+    mask0 = torch.zeros((1,), dtype=torch.long)
+    mask1 = torch.ones((1,), dtype=torch.long)
+
+    # Sanity check vision wrapper matches original FlowNav for BOTH mask=0 and mask=1
+    with torch.no_grad():
+        for mask in (mask0, mask1):
+            c_orig = trainer.model("vision_encoder", obs_img=obs_dummy, goal_img=goal_dummy, input_goal_mask=mask)
+            d_orig = trainer.model("dist_pred_net", obsgoal_cond=c_orig)
+            c_wrap, d_wrap = vision_mod(obs_dummy, goal_dummy, mask)
+            max_c = float((c_orig - c_wrap).abs().max())
+            max_d = float((d_orig - d_wrap).abs().max())
+            if max_c > 1e-5 or max_d > 1e-5:
+                raise AssertionError(
+                    f"FlowNav vision wrapper mismatch (mask={int(mask[0])}): cond={max_c}, dist={max_d}"
+                )
+
+    output_dir = Path(output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    vision_onnx = output_dir / f"{model_name}_vision.onnx"
+    noise_onnx = output_dir / f"{model_name}_noise_pred.onnx"
+
+    torch.onnx.export(
+        vision_mod,
+        (obs_dummy, goal_dummy, mask0),
+        str(vision_onnx),
+        export_params=True,
+        opset_version=opset,
+        do_constant_folding=True,
+        input_names=["obs_img", "goal_img", "input_goal_mask"],
+        output_names=["obs_cond", "dist_pred"],
+        dynamo=False,
+    )
+    onnx.checker.check_model(onnx.load(str(vision_onnx)))
+
+    sample_dummy = torch.randn(8, len_traj, 2, dtype=torch.float32)
+    t_dummy = torch.full((8,), 0.5, dtype=torch.float32)
+    cond_dummy = torch.randn(8, enc_dim, dtype=torch.float32)
+
+    torch.onnx.export(
+        noise_mod,
+        (sample_dummy, t_dummy, cond_dummy),
+        str(noise_onnx),
+        export_params=True,
+        opset_version=opset,
+        do_constant_folding=True,
+        input_names=["sample", "timestep", "global_cond"],
+        output_names=["noise_pred"],
+        dynamic_axes={
+            "sample": {0: "num_samples"},
+            "timestep": {0: "num_samples"},
+            "global_cond": {0: "num_samples"},
+            "noise_pred": {0: "num_samples"},
+        },
+        dynamo=False,
+    )
+    onnx.checker.check_model(onnx.load(str(noise_onnx)))
+
+    manifest_path = output_dir / f"{model_name}.onnx.json"
+    manifest = {
+        "model_type": "flownav",
+        "model_name": model_name,
+        "variant": "original" if model_name.endswith("_original") else "ulvn",
+        "image_size": [w, h],
+        "context_size": ctx,
+        "len_traj_pred": len_traj,
+        "encoding_size": enc_dim,
+        "learn_angle": bool(config.get("learn_angle", False)),
+        "normalize": bool(config.get("normalize", True)),
+        "frame_rate": float(config.get("frame_rate", 4)),
+        "k_steps": int(config.get("k_steps", 10)),
+        "action_stats": {
+            "min": ACTION_STATS["min"].tolist(),
+            "max": ACTION_STATS["max"].tolist(),
+        },
+        "mean": IMAGENET_MEAN,
+        "std": IMAGENET_STD,
+        "opset": opset,
+        "onnx_files": {
+            "vision_encoder": vision_onnx.name,
+            "noise_pred_net": noise_onnx.name,
+        },
+        "sha256": {
+            "vision_encoder": _sha256_file(vision_onnx),
+            "noise_pred_net": _sha256_file(noise_onnx),
+        },
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"[Export] Saved FlowNav ONNX: {vision_onnx.name}, {noise_onnx.name} + {manifest_path.name}")
+
+    if verify_images is not None:
+        verify_flownav_export(
             trainer=trainer,
             manifest_path=manifest_path,
             image_paths=list(verify_images),
@@ -659,6 +937,155 @@ def verify_nomad_export(
     return results
 
 
+def verify_flownav_export(
+    *,
+    trainer: InferenceFlowNavTrainer,
+    manifest_path: Path,
+    image_paths: Sequence[Path],
+    verify_trt: bool = True,
+    verify_trt_fp16: bool = False,
+    strict_fp16: bool = False,
+    trt_cache_dir: Optional[Path] = None,
+    num_samples: int = 8,
+    k_steps: int = 10,
+) -> Dict[str, Any]:
+    obs_imgs, goal_img = _load_pil_sequence(image_paths, trainer.config["context_size"] + 1)
+    obs_t = trainer.prepare_inputs(obs_imgs)
+    goal_t = trainer.prepare_inputs([goal_img])
+
+    rng = np.random.default_rng(12345)
+    len_traj = int(trainer.config["len_traj_pred"])
+    init_noise_np = rng.standard_normal((num_samples, len_traj, 2)).astype(np.float32)
+
+    with torch.no_grad():
+        mask0 = torch.zeros((1,), dtype=torch.long, device=trainer.device)
+        pt_cond = trainer.model("vision_encoder", obs_img=obs_t, goal_img=goal_t, input_goal_mask=mask0)
+        pt_dist = float(trainer.model("dist_pred_net", obsgoal_cond=pt_cond)[0, 0].cpu().item())
+        pt_cond_np = pt_cond.cpu().numpy().astype(np.float32)
+
+        cond_rep = pt_cond.repeat(num_samples, 1)
+        noisy_pt = torch.from_numpy(init_noise_np.copy()).to(trainer.device)
+        pt_vel_step0 = trainer.model(
+            "noise_pred_net",
+            sample=noisy_pt,
+            timestep=torch.full((num_samples,), 0.0, device=trainer.device, dtype=torch.float32),
+            global_cond=cond_rep,
+        ).cpu().numpy().astype(np.float32)
+
+        x_pt = trainer.sample_actions(
+            pt_cond,
+            num_samples=num_samples,
+            k_steps=k_steps,
+            initial_noise=torch.from_numpy(init_noise_np.copy()),
+        )
+        pt_euler_actions = trainer._flow_to_actions(x_pt)
+
+    results: Dict[str, Any] = {}
+    backends = [("cuda" if torch.cuda.is_available() else "cpu", False, "ort_fp32")]
+    if verify_trt and torch.cuda.is_available():
+        backends.append(("tensorrt", False, "trt_fp32"))
+        if verify_trt_fp16:
+            backends.append(("tensorrt", True, "trt_fp16"))
+
+    for backend, fp16, label in backends:
+        rt = OnnxFlowNavRuntime(
+            manifest_path,
+            backend=backend,
+            fp16=fp16,
+            trt_cache_dir=trt_cache_dir,
+            k_steps=k_steps,
+            default_num_samples=num_samples,
+            warmup=True,
+        )
+        obs_np = obs_t.cpu().numpy().astype(np.float32)
+        goal_np = goal_t.cpu().numpy().astype(np.float32)
+        rt_cond, rt_dist = rt.encode_vision(obs_np, goal_np, goal_mask=0)
+        cond_err = float(np.max(np.abs(rt_cond - pt_cond_np)))
+        cond_cos = float(
+            np.dot(rt_cond[0], pt_cond_np[0])
+            / max(float(np.linalg.norm(rt_cond[0]) * np.linalg.norm(pt_cond_np[0])), 1e-12)
+        )
+        dist_err = abs(rt_dist - pt_dist)
+
+        rt_vel_step0 = rt.predict_velocity(
+            init_noise_np,
+            0.0,
+            np.repeat(rt_cond, num_samples, axis=0),
+        )
+        vel_err = float(np.max(np.abs(rt_vel_step0 - pt_vel_step0)))
+
+        pred_pil = rt.predict(obs_imgs, goal_img, num_samples=num_samples, k_steps=k_steps)
+        assert pred_pil.actions.shape == (num_samples, len_traj, 2)
+
+        pred_det = rt.predict_tensors(
+            obs_np,
+            goal_np,
+            num_samples=num_samples,
+            k_steps=k_steps,
+            initial_noise=init_noise_np,
+        )
+        rollout_err = float(np.max(np.abs(pred_det.actions - pt_euler_actions)))
+        mean_rollout_err = float(np.mean(np.abs(pred_det.actions - pt_euler_actions)))
+
+        t0 = time.perf_counter()
+        iters = 10
+        for _ in range(iters):
+            rt.predict_tensors(
+                obs_np,
+                goal_np,
+                num_samples=num_samples,
+                k_steps=k_steps,
+                initial_noise=init_noise_np,
+            )
+        ms = (time.perf_counter() - t0) * 1000.0 / iters
+
+        results[label] = {
+            "provider": rt.active_provider,
+            "latency_ms": ms,
+            "cond_cos_sim": cond_cos,
+            "cond_max_err": cond_err,
+            "vel_step0_max_err": vel_err,
+            "euler_rollout_max_err": rollout_err,
+            "euler_rollout_mean_err": mean_rollout_err,
+            "dist_err": dist_err,
+        }
+        print(
+            f"[Verify FlowNav {label}] provider={rt.active_provider} | {ms:.2f}ms/infer | "
+            f"cond_cos={cond_cos:.6f} | cond_err={cond_err:.6f} | vel0_err={vel_err:.6f} | "
+            f"euler_mean_err={mean_rollout_err:.6f} | euler_max_err={rollout_err:.6f} | dist_err={dist_err:.6f}"
+        )
+
+    assert results["ort_fp32"]["cond_cos_sim"] >= 0.99999, results["ort_fp32"]
+    assert results["ort_fp32"]["cond_max_err"] < 2.5e-2, results["ort_fp32"]
+    assert results["ort_fp32"]["vel_step0_max_err"] < 5e-3, results["ort_fp32"]
+    assert results["ort_fp32"]["euler_rollout_mean_err"] < 1e-2, results["ort_fp32"]
+    if "trt_fp32" in results:
+        assert results["trt_fp32"]["cond_cos_sim"] >= 0.99999, results["trt_fp32"]
+        assert results["trt_fp32"]["cond_max_err"] < 2.5e-2, results["trt_fp32"]
+        assert results["trt_fp32"]["vel_step0_max_err"] < 5e-3, results["trt_fp32"]
+        assert results["trt_fp32"]["euler_rollout_mean_err"] < 1e-2, results["trt_fp32"]
+    if "trt_fp16" in results:
+        r16 = results["trt_fp16"]
+        fp16_ok = (
+            r16["cond_cos_sim"] >= 0.9999
+            and r16["cond_max_err"] < 5e-2
+            and r16["vel_step0_max_err"] < 2e-2
+            and r16["euler_rollout_mean_err"] < 2e-2
+        )
+        r16["accuracy_ok"] = fp16_ok
+        if not fp16_ok:
+            msg = (
+                f"[WARN] FlowNav TensorRT FP16 degraded on this GPU (cond_cos={r16['cond_cos_sim']:.6f}, "
+                f"cond_err={r16['cond_max_err']:.4f}, euler_mean_err={r16['euler_rollout_mean_err']:.4f}). "
+                "This is expected on pre-Ampere (e.g. Turing sm_75) GPUs due to GroupNorm FP16 variance "
+                "accumulation; keep trt_fp16=false (TensorRT FP32 passed with exact accuracy)."
+            )
+            if strict_fp16:
+                raise AssertionError(msg)
+            print(msg)
+    return results
+
+
 DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     "vint_ulvn": {
         "arch": "vint",
@@ -680,20 +1107,26 @@ DEFAULT_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "ckpt": REPO_ROOT / "checkpoints" / "original" / "nomad.pth",
         "config": REPO_ROOT / "config" / "model_configs" / "nomad_original.yaml",
     },
+    "flownav_original": {
+        "arch": "flownav",
+        "ckpt": REPO_ROOT / "checkpoints" / "original" / "flownav.pth",
+        "config": REPO_ROOT / "config" / "model_configs" / "flownav_original.yaml",
+    },
 }
 
 MODEL_GROUPS: Dict[str, List[str]] = {
-    "all": ["vint_ulvn", "nomad_ulvn", "vint_original", "nomad_original"],
+    "all": ["vint_ulvn", "nomad_ulvn", "vint_original", "nomad_original", "flownav_original"],
     "ulvn": ["vint_ulvn", "nomad_ulvn"],
-    "original": ["vint_original", "nomad_original"],
+    "original": ["vint_original", "nomad_original", "flownav_original"],
     "vint": ["vint_ulvn", "vint_original"],
     "nomad": ["nomad_ulvn", "nomad_original"],
+    "flownav": ["flownav_original"],
 }
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Export ULVN-retrained and original ViNT/NoMaD checkpoints to ONNX + TensorRT verification."
+        description="Export ULVN-retrained and original ViNT/NoMaD/FlowNav checkpoints to ONNX + TensorRT verification."
     )
     parser.add_argument(
         "--model",
@@ -704,12 +1137,14 @@ def build_parser() -> argparse.ArgumentParser:
             "original",
             "vint",
             "nomad",
+            "flownav",
             "vint_ulvn",
             "nomad_ulvn",
             "vint_original",
             "nomad_original",
+            "flownav_original",
         ],
-        help="Model or group to export (default: all 4 checkpoints).",
+        help="Model or group to export (default: all 5 checkpoints).",
     )
     parser.add_argument("--vint-ulvn-ckpt", default=str(DEFAULT_MODEL_SPECS["vint_ulvn"]["ckpt"]))
     parser.add_argument("--vint-ulvn-config", default=str(DEFAULT_MODEL_SPECS["vint_ulvn"]["config"]))
@@ -719,6 +1154,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--vint-original-config", default=str(DEFAULT_MODEL_SPECS["vint_original"]["config"]))
     parser.add_argument("--nomad-original-ckpt", default=str(DEFAULT_MODEL_SPECS["nomad_original"]["ckpt"]))
     parser.add_argument("--nomad-original-config", default=str(DEFAULT_MODEL_SPECS["nomad_original"]["config"]))
+    parser.add_argument("--flownav-original-ckpt", default=str(DEFAULT_MODEL_SPECS["flownav_original"]["ckpt"]))
+    parser.add_argument("--flownav-original-config", default=str(DEFAULT_MODEL_SPECS["flownav_original"]["config"]))
     parser.add_argument("--output-dir", default=str(REPO_ROOT / "models"))
     parser.add_argument("--opset", type=int, default=17)
     parser.add_argument("--verify-dir", default=None, help="Directory of real frames for verification.")
@@ -754,6 +1191,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "nomad_ulvn": ("nomad", Path(args.nomad_ulvn_ckpt), Path(args.nomad_ulvn_config)),
         "vint_original": ("vint", Path(args.vint_original_ckpt), Path(args.vint_original_config)),
         "nomad_original": ("nomad", Path(args.nomad_original_ckpt), Path(args.nomad_original_config)),
+        "flownav_original": ("flownav", Path(args.flownav_original_ckpt), Path(args.flownav_original_config)),
     }
 
     targets = MODEL_GROUPS.get(args.model, [args.model])
@@ -778,8 +1216,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 verify_trt=not args.skip_trt_verify,
                 verify_trt_fp16=args.verify_fp16,
             )
-        else:
+        elif arch == "nomad":
             export_nomad_onnx(
+                checkpoint_path=ckpt_path,
+                config_path=cfg_path,
+                output_dir=out_dir,
+                model_name=model_name,
+                opset=args.opset,
+                verify_images=verify_imgs,
+                verify_trt=not args.skip_trt_verify,
+                verify_trt_fp16=args.verify_fp16,
+            )
+        else:
+            export_flownav_onnx(
                 checkpoint_path=ckpt_path,
                 config_path=cfg_path,
                 output_dir=out_dir,

@@ -50,13 +50,15 @@ services:
     environment:
       ULVN_TOPOGRAPH_PATH: /data/map.topograph
       ULVN_MODELS_DIR: /var/cache/ulvn/models
+      ULVN_CHECKPOINTS_DIR: /var/cache/ulvn/checkpoints
       ULVN_TRT_CACHE_DIR: /var/cache/ulvn/trt
-      ULVN_INFERENCE_BACKEND: ${ULVN_INFERENCE_BACKEND:-auto}
+      ULVN_INFERENCE_BACKEND: ${ULVN_LOCAL_INFERENCE_BACKEND:-${ULVN_INFERENCE_BACKEND:-auto}}
       ULVN_TRT_FP16: ${ULVN_TRT_FP16:-false}
       ULVN_IMAGE_TOPIC: ${ULVN_IMAGE_TOPIC:-/camera/image_raw}
       ULVN_LOCAL_PLANNER_MODEL: ${ULVN_LOCAL_PLANNER_MODEL:-nomad_ulvn}
       ULVN_SUBGOAL_INPUT_MODE: ${ULVN_SUBGOAL_INPUT_MODE:-topograph}
       ULVN_LOCAL_PLANNER_NUM_SAMPLES: ${ULVN_LOCAL_PLANNER_NUM_SAMPLES:-8}
+      ULVN_FLOWNAV_K_STEPS: ${ULVN_FLOWNAV_K_STEPS:-10}
       ULVN_MAX_V: ${ULVN_MAX_V:-0.3}
       ULVN_MAX_W: ${ULVN_MAX_W:-0.4}
       ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
@@ -64,8 +66,52 @@ services:
     volumes:
       - "${ULVN_TOPOGRAPH_PATH:?Set ULVN_TOPOGRAPH_PATH to a .topograph file}:/data/map.topograph:ro"
       - "${ULVN_MODELS_DIR:-./models}:/var/cache/ulvn/models:ro"
+      - "${ULVN_CHECKPOINTS_DIR:-./checkpoints}:/var/cache/ulvn/checkpoints:ro"
       - "${ULVN_TRT_CACHE_DIR:-./cache/trt}:/var/cache/ulvn/trt:rw"
     command: ["ros2", "launch", "ulvn_ros2", "ulvn_local_planner.launch.py"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  ulvn-flownav-planner:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.ros2
+      args:
+        ROS_DISTRO: ${ROS_DISTRO:-lyrical}
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
+    image: ulvn-ros2:${ROS_DISTRO:-lyrical}
+    user: "${UID:-1000}:${GID:-1000}"
+    profiles: ["flownav"]
+    network_mode: host
+    ipc: host
+    environment:
+      ULVN_TOPOGRAPH_PATH: /data/map.topograph
+      ULVN_MODELS_DIR: /var/cache/ulvn/models
+      ULVN_CHECKPOINTS_DIR: /var/cache/ulvn/checkpoints
+      ULVN_TRT_CACHE_DIR: /var/cache/ulvn/trt
+      ULVN_INFERENCE_BACKEND: ${ULVN_LOCAL_INFERENCE_BACKEND:-${ULVN_INFERENCE_BACKEND:-auto}}
+      ULVN_TRT_FP16: ${ULVN_TRT_FP16:-false}
+      ULVN_IMAGE_TOPIC: ${ULVN_IMAGE_TOPIC:-/camera/image_raw}
+      ULVN_FLOWNAV_MODEL: ${ULVN_FLOWNAV_MODEL:-flownav_original}
+      ULVN_SUBGOAL_INPUT_MODE: ${ULVN_SUBGOAL_INPUT_MODE:-topograph}
+      ULVN_LOCAL_PLANNER_NUM_SAMPLES: ${ULVN_LOCAL_PLANNER_NUM_SAMPLES:-8}
+      ULVN_FLOWNAV_K_STEPS: ${ULVN_FLOWNAV_K_STEPS:-10}
+      ULVN_MAX_V: ${ULVN_MAX_V:-0.3}
+      ULVN_MAX_W: ${ULVN_MAX_W:-0.4}
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+      RMW_IMPLEMENTATION: ${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
+    volumes:
+      - "${ULVN_TOPOGRAPH_PATH:?Set ULVN_TOPOGRAPH_PATH to a .topograph file}:/data/map.topograph:ro"
+      - "${ULVN_MODELS_DIR:-./models}:/var/cache/ulvn/models:ro"
+      - "${ULVN_CHECKPOINTS_DIR:-./checkpoints}:/var/cache/ulvn/checkpoints:ro"
+      - "${ULVN_TRT_CACHE_DIR:-./cache/trt}:/var/cache/ulvn/trt:rw"
+    command: ["ros2", "launch", "ulvn_ros2", "ulvn_flownav_planner.launch.py"]
     deploy:
       resources:
         reservations:

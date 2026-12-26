@@ -60,7 +60,7 @@ ulvn-export-local-planner = "scripts.export_local_planner_onnx:main"
 ulvn-validate = "scripts.validate_topomap:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["ulvn_core", "ulvn_mapping", "ulvn_web", "scripts"]
+packages = ["ulvn_core", "ulvn_mapping", "ulvn_web", "scripts", "inference_utils", "vint_train", "diffusion_policy"]
 
 [[tool.uv.index]]
 name = "pytorch-cu128"

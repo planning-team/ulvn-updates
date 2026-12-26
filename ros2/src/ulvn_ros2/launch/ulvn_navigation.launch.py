@@ -51,7 +51,30 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "inference_backend",
                 default_value=os.environ.get("ULVN_INFERENCE_BACKEND", "auto"),
-                description="Inference backend (auto|tensorrt|cuda|cpu).",
+                description="Global VPR inference backend (auto|tensorrt|cuda|cpu).",
+            ),
+            DeclareLaunchArgument(
+                "local_inference_backend",
+                default_value=os.environ.get(
+                    "ULVN_LOCAL_INFERENCE_BACKEND",
+                    os.environ.get("ULVN_INFERENCE_BACKEND", "auto"),
+                ),
+                description="Local planner inference backend (auto|tensorrt|cuda|cpu|pytorch|pytorch_cuda|pytorch_cpu).",
+            ),
+            DeclareLaunchArgument(
+                "checkpoints_dir",
+                default_value=os.environ.get("ULVN_CHECKPOINTS_DIR", ""),
+                description="Directory containing PyTorch checkpoints when local_inference_backend=pytorch.",
+            ),
+            DeclareLaunchArgument(
+                "checkpoint_path",
+                default_value=os.environ.get("ULVN_LOCAL_PLANNER_CKPT_PATH", ""),
+                description="Optional explicit PyTorch .pth checkpoint path for local planner.",
+            ),
+            DeclareLaunchArgument(
+                "k_steps",
+                default_value=os.environ.get("ULVN_FLOWNAV_K_STEPS", "0"),
+                description="FlowNav Euler ODE time-grid steps (0 uses model default 10).",
             ),
             DeclareLaunchArgument(
                 "image_topic",
@@ -71,7 +94,7 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "local_planner_model",
                 default_value=os.environ.get("ULVN_LOCAL_PLANNER_MODEL", "nomad_ulvn"),
-                description="Local planner model (nomad_ulvn | vint_ulvn | nomad_original | vint_original | nomad | vint).",
+                description="Local planner model (nomad_ulvn | vint_ulvn | nomad_original | vint_original | flownav_original | nomad | vint | flownav).",
             ),
             DeclareLaunchArgument(
                 "goal_node_id",
@@ -138,8 +161,11 @@ def generate_launch_description():
                             "params_file": LaunchConfiguration("local_planner_params_file"),
                             "model_name": LaunchConfiguration("local_planner_model"),
                             "models_dir": LaunchConfiguration("models_dir"),
+                            "checkpoints_dir": LaunchConfiguration("checkpoints_dir"),
+                            "checkpoint_path": LaunchConfiguration("checkpoint_path"),
                             "trt_cache_dir": LaunchConfiguration("trt_cache_dir"),
-                            "inference_backend": LaunchConfiguration("inference_backend"),
+                            "inference_backend": LaunchConfiguration("local_inference_backend"),
+                            "k_steps": LaunchConfiguration("k_steps"),
                             "subgoal_input_mode": LaunchConfiguration("subgoal_input_mode"),
                             "topograph_path": LaunchConfiguration("topograph_path"),
                             "image_topic": LaunchConfiguration("image_topic"),

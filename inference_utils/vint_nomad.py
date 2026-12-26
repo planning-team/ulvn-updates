@@ -13,6 +13,7 @@ import torchvision.transforms.functional as TF
 from diffusers import DDIMScheduler, DDPMScheduler
 
 from diffusion_policy.model.diffusion.conditional_unet1d import ConditionalUnet1D
+from vint_train.models.flownav.flownav_vint import DEFAULT_DEPTH_CFG, FlowNav_ViNT
 from vint_train.models.nomad.nomad import DenseNetwork, NoMaD
 from vint_train.models.nomad.nomad_vint import NoMaD_ViNT, replace_bn_with_gn
 from vint_train.models.vint.vint import ViNT
@@ -188,13 +189,25 @@ class InferenceViNTTrainer(BaseInferenceTrainer):
         )
 
     @torch.no_grad()
-    def action_inference(self, obs_images: torch.Tensor, goal_images: Optional[torch.Tensor] = None, num_samples: int = 8):
+    def predict_with_distance(
+        self,
+        obs_images: torch.Tensor,
+        goal_images: Optional[torch.Tensor] = None,
+        num_samples: int = 1,
+        goal_mask: int = 0,
+    ) -> Tuple[np.ndarray, float, np.ndarray]:
+        del num_samples, goal_mask
         if goal_images is None:
             goal_images = obs_images[:, -3:, :, :]
-        _distances, actions = self.model(obs_images, goal_images)
-        actions = to_numpy(actions)
-        if self.config.get("learn_angle", False):
-            actions = actions[:, :, :2]
+        distances, actions = self.model(obs_images, goal_images)
+        raw_actions = to_numpy(actions).astype(np.float32, copy=False)
+        xy_actions = raw_actions[:, :, :2].copy() if self.config.get("learn_angle", False) else raw_actions.copy()
+        dist_val = float(to_numpy(distances).reshape(-1)[0])
+        return xy_actions, dist_val, raw_actions
+
+    @torch.no_grad()
+    def action_inference(self, obs_images: torch.Tensor, goal_images: Optional[torch.Tensor] = None, num_samples: int = 8):
+        actions, _dist, _raw = self.predict_with_distance(obs_images, goal_images=goal_images, num_samples=num_samples)
         return actions
 
 
@@ -287,16 +300,177 @@ class InferenceNoMaDTrainer(BaseInferenceTrainer):
         return noisy_actions
 
     @torch.no_grad()
-    def action_inference(self, obs_images: torch.Tensor, goal_images: Optional[torch.Tensor] = None, num_samples: int = 8):
+    def predict_with_distance(
+        self,
+        obs_images: torch.Tensor,
+        goal_images: Optional[torch.Tensor] = None,
+        num_samples: int = 8,
+        goal_mask: int = 0,
+    ) -> Tuple[np.ndarray, float, np.ndarray]:
         if goal_images is None:
             goal_images = obs_images[:, -3:, :, :]
         batch_size = obs_images.shape[0]
-        goal_mask = torch.zeros(batch_size, dtype=torch.long, device=self.device)
+        mask_tensor = torch.full((batch_size,), int(goal_mask), dtype=torch.long, device=self.device)
         obs_cond = self.model(
             "vision_encoder",
             obs_img=obs_images,
             goal_img=goal_images,
-            input_goal_mask=goal_mask,
+            input_goal_mask=mask_tensor,
         )
+        dist_pred = self.model("dist_pred_net", obsgoal_cond=obs_cond)
+        dist_val = float(to_numpy(dist_pred).reshape(-1)[0])
         sampled = self._sample_actions(obs_cond, num_samples=max(1, int(num_samples)))
-        return self._diffusion_to_actions(sampled)
+        actions = self._diffusion_to_actions(sampled).astype(np.float32, copy=False)
+        return actions, dist_val, actions
+
+    @torch.no_grad()
+    def action_inference(self, obs_images: torch.Tensor, goal_images: Optional[torch.Tensor] = None, num_samples: int = 8):
+        actions, _dist, _raw = self.predict_with_distance(obs_images, goal_images=goal_images, num_samples=num_samples)
+        return actions
+
+
+class InferenceFlowNavTrainer(BaseInferenceTrainer):
+    """FlowNav flow-matching + monocular depth-prior inference wrapper returning waypoint samples."""
+
+    def __init__(self, config: Dict[str, Any], checkpoint_path: str):
+        super().__init__(config, checkpoint_path)
+        self.k_steps = max(1, int(self.config.get("k_steps", 10)))
+
+    def _create_model(self) -> torch.nn.Module:
+        required = [
+            "image_size",
+            "len_traj_pred",
+            "encoding_size",
+            "context_size",
+            "mha_num_attention_heads",
+            "mha_num_attention_layers",
+            "mha_ff_dim_factor",
+            "down_dims",
+            "cond_predict_scale",
+        ]
+        missing = [key for key in required if key not in self.config]
+        if missing:
+            raise KeyError(f"FlowNav config missing required keys: {missing}")
+
+        vision_encoder = FlowNav_ViNT(
+            obs_encoding_size=self.config["encoding_size"],
+            obs_encoder=self.config.get("obs_encoder", "efficientnet-b0"),
+            context_size=self.config["context_size"],
+            mha_num_attention_heads=self.config["mha_num_attention_heads"],
+            mha_num_attention_layers=self.config["mha_num_attention_layers"],
+            mha_ff_dim_factor=self.config["mha_ff_dim_factor"],
+            depth_cfg=self.config.get("depth") or DEFAULT_DEPTH_CFG,
+        )
+        noise_pred_net = ConditionalUnet1D(
+            input_dim=2,
+            global_cond_dim=self.config["encoding_size"],
+            down_dims=self.config["down_dims"],
+            cond_predict_scale=self.config["cond_predict_scale"],
+        )
+        dist_pred_net = DenseNetwork(embedding_dim=self.config["encoding_size"])
+        return NoMaD(vision_encoder=vision_encoder, noise_pred_net=noise_pred_net, dist_pred_net=dist_pred_net)
+
+    def _load_checkpoint(self, checkpoint_path: str) -> None:
+        super()._load_checkpoint(checkpoint_path)
+        # Optional fallback if a custom training checkpoint omitted frozen depth_encoder weights
+        missing_depth = [k for k in self.checkpoint_missing_keys if k.startswith("vision_encoder.depth_encoder.")]
+        depth_weights = (self.config.get("depth") or {}).get("weights_path")
+        if missing_depth and depth_weights and str(depth_weights) != "<DEPTH_ANYTHING_WEIGHTS_PATH>":
+            from pathlib import Path
+
+            dw_path = Path(str(depth_weights))
+            if dw_path.is_file():
+                d_ckpt = _load_checkpoint_file(str(dw_path), map_location=self.device)
+                d_sd = d_ckpt.get("state_dict", d_ckpt) if isinstance(d_ckpt, dict) else d_ckpt
+                cleaned = {
+                    k.replace("pretrained.", ""): v
+                    for k, v in d_sd.items()
+                    if "pretrained." in k or k in self.model.vision_encoder.depth_encoder.state_dict()
+                }
+                d_missing, _ = self.model.vision_encoder.depth_encoder.load_state_dict(cleaned, strict=False)
+                still_missing = {f"vision_encoder.depth_encoder.{k}" for k in d_missing}
+                self.checkpoint_missing_keys = [
+                    k for k in self.checkpoint_missing_keys
+                    if not k.startswith("vision_encoder.depth_encoder.") or k in still_missing
+                ]
+
+    @staticmethod
+    def _flow_to_actions(flow_output: torch.Tensor) -> np.ndarray:
+        ndeltas = to_numpy(flow_output.reshape(flow_output.shape[0], -1, 2))
+        deltas = InferenceNoMaDTrainer._unnormalize_data(ndeltas, ACTION_STATS)
+        return np.cumsum(deltas, axis=1).astype(np.float32, copy=False)
+
+    @torch.no_grad()
+    def sample_actions(
+        self,
+        cond: torch.Tensor,
+        num_samples: int = 8,
+        *,
+        k_steps: Optional[int] = None,
+        initial_noise: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Integrate the FlowNav conditional vector field from t=0 to t=1 using fixed-step Euler ODE.
+
+        Matches ``torchdiffeq.odeint(..., torch.linspace(0, 1, k_steps), method='euler')`` bit-for-bit
+        without requiring ``torchdiffeq``. When ``k_steps == 1``, executes a single Euler step ``0 -> 1``.
+        """
+
+        n = max(1, int(num_samples))
+        cond_rep = cond.repeat(n, 1)
+        if initial_noise is not None:
+            x = initial_noise.to(device=self.device, dtype=torch.float32).clone()
+        else:
+            x = torch.randn((cond_rep.shape[0], int(self.config["len_traj_pred"]), 2), device=self.device)
+
+        steps = max(1, int(k_steps if k_steps is not None else self.k_steps))
+        grid_points = 2 if steps == 1 else steps
+        ts = torch.linspace(0.0, 1.0, grid_points, device=self.device, dtype=torch.float32)
+
+        for i in range(grid_points - 1):
+            t_curr = ts[i]
+            dt = ts[i + 1] - t_curr
+            t_batch = torch.full((x.shape[0],), float(t_curr.item()), device=self.device, dtype=torch.float32)
+            vel = self.model("noise_pred_net", sample=x, timestep=t_batch, global_cond=cond_rep)
+            x = x + dt * vel
+        return x
+
+    @torch.no_grad()
+    def predict_with_distance(
+        self,
+        obs_images: torch.Tensor,
+        goal_images: Optional[torch.Tensor] = None,
+        num_samples: int = 8,
+        goal_mask: int = 0,
+        k_steps: Optional[int] = None,
+    ) -> Tuple[np.ndarray, float, np.ndarray]:
+        if goal_images is None:
+            goal_images = obs_images[:, -3:, :, :]
+        batch_size = obs_images.shape[0]
+        mask_tensor = torch.full((batch_size,), int(goal_mask), dtype=torch.long, device=self.device)
+        obs_cond = self.model(
+            "vision_encoder",
+            obs_img=obs_images,
+            goal_img=goal_images,
+            input_goal_mask=mask_tensor,
+        )
+        dist_pred = self.model("dist_pred_net", obsgoal_cond=obs_cond)
+        dist_val = float(to_numpy(dist_pred).reshape(-1)[0])
+        sampled = self.sample_actions(obs_cond, num_samples=num_samples, k_steps=k_steps)
+        actions = self._flow_to_actions(sampled)
+        return actions, dist_val, actions
+
+    @torch.no_grad()
+    def action_inference(
+        self,
+        obs_images: torch.Tensor,
+        goal_images: Optional[torch.Tensor] = None,
+        num_samples: int = 8,
+        k_steps: Optional[int] = None,
+    ):
+        actions, _dist, _raw = self.predict_with_distance(
+            obs_images,
+            goal_images=goal_images,
+            num_samples=num_samples,
+            k_steps=k_steps,
+        )
+        return actions

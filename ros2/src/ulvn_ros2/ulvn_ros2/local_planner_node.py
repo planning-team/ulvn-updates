@@ -1,4 +1,4 @@
-"""ROS 2 ViNT / NoMaD local planner node powered by ONNX Runtime / TensorRT."""
+"""ROS 2 ViNT / NoMaD / FlowNav local planner node (ONNX Runtime / TensorRT & vanilla PyTorch)."""
 
 from __future__ import annotations
 
@@ -46,7 +46,20 @@ def _normalize_model_name(name: str) -> str:
         return "nomad_original"
     if low == "vint":
         return "vint_original"
+    if low == "flownav":
+        return "flownav_original"
     return name.strip()
+
+
+def _resolve_checkpoints_dir(param_val: str) -> Optional[Path]:
+    raw = str(param_val or os.environ.get("ULVN_CHECKPOINTS_DIR", "")).strip()
+    if raw:
+        return Path(raw)
+    if Path("checkpoints").is_dir():
+        return Path("checkpoints")
+    if Path("../checkpoints").is_dir():
+        return Path("../checkpoints")
+    return None
 
 
 def _resolve_models_dir(param_val: str) -> Path:
@@ -70,23 +83,34 @@ def _resolve_trt_cache_dir(param_val: str) -> str:
 
 
 class UlvnLocalPlannerNode(Node):
-    """ROS 2 local planner consuming camera frames + subgoals to publish ViNT/NoMaD waypoints."""
+    """ROS 2 local planner consuming camera frames + subgoals to publish ViNT/NoMaD/FlowNav waypoints."""
 
-    def __init__(self) -> None:
-        super().__init__("ulvn_local_planner_node")
+    def __init__(
+        self,
+        *,
+        node_name: str = "ulvn_local_planner_node",
+        default_model_name: Optional[str] = None,
+    ) -> None:
+        super().__init__(node_name)
 
-        # Model & runtime parameters
-        self.declare_parameter("model_name", os.environ.get("ULVN_LOCAL_PLANNER_MODEL", "nomad_ulvn"))
+        fallback_model = default_model_name or os.environ.get("ULVN_LOCAL_PLANNER_MODEL", "nomad_ulvn")
+
+        # Model & runtime parameters (supports both TensorRT/ONNX and vanilla PyTorch backends)
+        self.declare_parameter("model_name", fallback_model)
         self.declare_parameter("onnx_model_path", os.environ.get("ULVN_LOCAL_PLANNER_ONNX_PATH", ""))
         self.declare_parameter("models_dir", os.environ.get("ULVN_MODELS_DIR", ""))
+        self.declare_parameter("checkpoint_path", os.environ.get("ULVN_LOCAL_PLANNER_CKPT_PATH", ""))
+        self.declare_parameter("model_config_path", os.environ.get("ULVN_LOCAL_PLANNER_CONFIG_PATH", ""))
+        self.declare_parameter("checkpoints_dir", os.environ.get("ULVN_CHECKPOINTS_DIR", ""))
         self.declare_parameter("trt_cache_dir", os.environ.get("ULVN_TRT_CACHE_DIR", ""))
         self.declare_parameter("inference_backend", os.environ.get("ULVN_INFERENCE_BACKEND", "auto"))
         env_fp16 = os.environ.get("ULVN_TRT_FP16", "false").strip().lower() in ("1", "true", "yes")
         self.declare_parameter("trt_fp16", env_fp16)
         self.declare_parameter("device_id", 0)
-        self.declare_parameter("num_samples", 8)
+        self.declare_parameter("num_samples", int(os.environ.get("ULVN_LOCAL_PLANNER_NUM_SAMPLES", "8")))
         self.declare_parameter("scheduler_type", "")
         self.declare_parameter("num_inference_steps", 0)
+        self.declare_parameter("k_steps", int(os.environ.get("ULVN_FLOWNAV_K_STEPS", "0")))
 
         # Subgoal input mode: "topograph" (default) or "topic"
         self.declare_parameter(
@@ -141,18 +165,28 @@ class UlvnLocalPlannerNode(Node):
                 )
             self.topograph = TopographReader(topo_path_str)
 
-        # Resolve and load local planner ONNX/TensorRT runtime
+        # Resolve and load local planner runtime (ONNX/TensorRT or vanilla PyTorch)
+        backend = str(self.get_parameter("inference_backend").value).strip()
+        is_pytorch = backend.lower() in ("pytorch", "torch", "pytorch_cuda", "pytorch_cpu")
         onnx_path_str = str(
             self.get_parameter("onnx_model_path").value
             or os.environ.get("ULVN_LOCAL_PLANNER_ONNX_PATH", "")
         ).strip()
         models_dir = _resolve_models_dir(str(self.get_parameter("models_dir").value))
+        ckpt_path_str = str(
+            self.get_parameter("checkpoint_path").value
+            or os.environ.get("ULVN_LOCAL_PLANNER_CKPT_PATH", "")
+        ).strip() or None
+        cfg_path_str = str(
+            self.get_parameter("model_config_path").value
+            or os.environ.get("ULVN_LOCAL_PLANNER_CONFIG_PATH", "")
+        ).strip() or None
+        checkpoints_dir = _resolve_checkpoints_dir(str(self.get_parameter("checkpoints_dir").value))
         model_name = _normalize_model_name(
-            str(self.get_parameter("model_name").value or os.environ.get("ULVN_LOCAL_PLANNER_MODEL", "nomad_ulvn"))
+            str(self.get_parameter("model_name").value or fallback_model)
         )
-        model_target = onnx_path_str if onnx_path_str else model_name
+        model_target = onnx_path_str if (onnx_path_str and not is_pytorch) else model_name
 
-        backend = str(self.get_parameter("inference_backend").value)
         trt_fp16 = bool(self.get_parameter("trt_fp16").value)
         device_id = int(self.get_parameter("device_id").value)
         trt_cache_dir = _resolve_trt_cache_dir(str(self.get_parameter("trt_cache_dir").value))
@@ -160,6 +194,8 @@ class UlvnLocalPlannerNode(Node):
         sched_override = str(self.get_parameter("scheduler_type").value).strip() or None
         steps_param = int(self.get_parameter("num_inference_steps").value)
         steps_override = steps_param if steps_param > 0 else None
+        k_steps_param = int(self.get_parameter("k_steps").value)
+        k_steps_override = k_steps_param if k_steps_param > 0 else None
 
         self.runtime = load_local_planner_runtime(
             model_target,
@@ -170,6 +206,10 @@ class UlvnLocalPlannerNode(Node):
             trt_cache_dir=trt_cache_dir,
             scheduler_type=sched_override,
             num_inference_steps=steps_override,
+            k_steps=k_steps_override,
+            checkpoint_path=ckpt_path_str,
+            model_config_path=cfg_path_str,
+            checkpoints_dir=checkpoints_dir,
             default_num_samples=self.num_samples,
             warmup=True,
         )
@@ -177,7 +217,7 @@ class UlvnLocalPlannerNode(Node):
             f"Loaded local planner model={self.runtime.model_name} (type={self.runtime.model_type}, "
             f"ctx={self.runtime.context_size}, len_traj={self.runtime.len_traj_pred}, "
             f"img_size={self.runtime.image_size}) | subgoal_input_mode={self.subgoal_input_mode} "
-            f"| ORT provider={self.runtime.active_provider}"
+            f"| provider={self.runtime.active_provider}"
         )
 
         # Control params
