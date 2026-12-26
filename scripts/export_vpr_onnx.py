@@ -174,6 +174,7 @@ def export_vpr_onnx(
     static_batch: bool = True,
     verify_images: Optional[Sequence[Path]] = None,
     verify_trt: bool = True,
+    verify_trt_fp16: bool = False,
 ) -> Path:
     w, h = int(img_size[0]), int(img_size[1])
     w_eff, h_eff = _compute_effective_size(arch, w, h)
@@ -233,6 +234,7 @@ def export_vpr_onnx(
             logical_size=(w, h),
             image_paths=list(verify_images),
             verify_trt=verify_trt,
+            verify_trt_fp16=verify_trt_fp16,
         )
 
     return output_path
@@ -245,8 +247,9 @@ def verify_exported_model(
     logical_size: Tuple[int, int],
     image_paths: Sequence[Path],
     verify_trt: bool = True,
+    verify_trt_fp16: bool = False,
 ) -> dict:
-    """Compare raw PyTorch model vs ORT CPU/CUDA FP32 and TensorRT FP16 on real images."""
+    """Compare raw PyTorch model vs ORT CPU/CUDA FP32 and TensorRT FP32 (plus optional FP16) on real images."""
 
     pil_imgs = [Image.open(p).convert("RGB") for p in image_paths]
     pt_vecs: List[np.ndarray] = []
@@ -264,23 +267,33 @@ def verify_exported_model(
             pt_vecs.append(vec)
 
     fp32_backend = "cuda" if torch.cuda.is_available() else "cpu"
-    rt_fp32 = OnnxVPRRuntime(onnx_path, backend=fp32_backend, warmup=True)
+    rt_fp32 = OnnxVPRRuntime(onnx_path, backend=fp32_backend, fp16=False, warmup=True)
     fp32_sims = [float(np.dot(pt, rt_fp32.encode(im))) for pt, im in zip(pt_vecs, pil_imgs)]
     min_fp32 = min(fp32_sims)
     print(f"[Verify] PyTorch vs ORT ({rt_fp32.active_provider}): min cos_sim = {min_fp32:.6f}")
     if min_fp32 < 0.9999:
         raise AssertionError(f"ORT FP32 cosine similarity {min_fp32:.6f} < 0.9999")
 
-    min_trt = None
+    min_trt_fp32 = None
+    min_trt_fp16 = None
     if verify_trt:
-        rt_trt = OnnxVPRRuntime(onnx_path, backend="tensorrt", fp16=True, warmup=True)
+        rt_trt = OnnxVPRRuntime(onnx_path, backend="tensorrt", fp16=False, warmup=True)
         trt_sims = [float(np.dot(pt, rt_trt.encode(im))) for pt, im in zip(pt_vecs, pil_imgs)]
-        min_trt = min(trt_sims)
-        print(f"[Verify] PyTorch vs TensorRT FP16: min cos_sim = {min_trt:.6f}")
-        if min_trt < 0.999:
-            raise AssertionError(f"TensorRT FP16 cosine similarity {min_trt:.6f} < 0.999")
+        min_trt_fp32 = min(trt_sims)
+        print(f"[Verify] PyTorch vs TensorRT FP32: min cos_sim = {min_trt_fp32:.6f}")
+        if min_trt_fp32 < 0.9999:
+            raise AssertionError(f"TensorRT FP32 cosine similarity {min_trt_fp32:.6f} < 0.9999")
+        if verify_trt_fp16:
+            rt_trt16 = OnnxVPRRuntime(onnx_path, backend="tensorrt", fp16=True, warmup=True)
+            trt16_sims = [float(np.dot(pt, rt_trt16.encode(im))) for pt, im in zip(pt_vecs, pil_imgs)]
+            min_trt_fp16 = min(trt16_sims)
+            print(f"[Verify] PyTorch vs TensorRT FP16: min cos_sim = {min_trt_fp16:.6f}")
 
-    return {"min_cos_fp32": min_fp32, "min_cos_trt_fp16": min_trt}
+    return {
+        "min_cos_fp32": min_fp32,
+        "min_cos_trt_fp32": min_trt_fp32,
+        "min_cos_trt_fp16": min_trt_fp16,
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -297,6 +310,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--verify-dir", default=None, help="Optional directory of images to verify ORT/TRT accuracy.")
     parser.add_argument("--verify-count", type=int, default=5)
     parser.add_argument("--skip-trt-verify", action="store_true")
+    parser.add_argument("--verify-fp16", action="store_true", help="Also benchmark TensorRT FP16 (optional; FP32 is default).")
     return parser
 
 
@@ -316,6 +330,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         static_batch=not args.dynamic_batch,
         verify_images=verify_imgs,
         verify_trt=not args.skip_trt_verify,
+        verify_trt_fp16=args.verify_fp16,
     )
     return 0
 

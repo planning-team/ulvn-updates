@@ -239,7 +239,7 @@ uv run ulvn-export-onnx \
 Notes:
 - By default, models are exported with static batch size `1` for minimal TensorRT latency (pass `--dynamic-batch` if dynamic batching is required).
 - The generated `models/megaloc_320x320.onnx.json` sidecar records `arch`, `logical_img_size`, `model_input_size`, `output_dim`, normalization constants, and `sha256`, which `OnnxVPRRuntime` validates against `.topograph` metadata at startup.
-- **FP16 vs FP32 note for MegaLoc:** TensorRT FP32 achieves ~`0.999994` cosine similarity to PyTorch (~16–20 ms/frame on A100), whereas forced TensorRT FP16 (`trt_fp16: true`) runs slightly faster (~10–15 ms/frame) with ~`0.9789` cosine similarity due to DINOv2 + Sinkhorn `logsumexp`/`exp` dynamic range. Set `trt_fp16: false` in `ulvn_planner.yaml` if you require near-bit-exact FP32 descriptors.
+- **FP32 default (`trt_fp16: false`) for MegaLoc:** `OnnxVPRRuntime` and `ulvn_planner` default to **TensorRT FP32 (`trt_fp16: false` / `ULVN_TRT_FP16=false`)**, achieving **`0.999997`** cosine similarity to PyTorch at **`3.57 ms/infer` (`~280 Hz` pure GPU, `~58 Hz` including 640×480 PIL preprocessing + BPL/BASS on A100)** while staying accurate across pre-Ampere (Turing `sm_75`, e.g. RTX 2070) and Ampere+ GPUs. Optional FP16 (`trt_fp16: true`) drops MegaLoc cosine similarity to ~`0.9789` due to DINOv2 + Sinkhorn `logsumexp`/`exp` dynamic range.
 
 ---
 
@@ -287,12 +287,16 @@ You do **not** run a separate `trtexec` step — ONNX Runtime's `TensorrtExecuti
    - **Cold build (first time on a GPU architecture, e.g. `sm80`):** TensorRT profiles tactics across EfficientNet's conv layers and saves `TensorrtExecutionProvider_TRTKernel_*.engine` + `TensorrtExecutionProvider_cache_sm*.timing` into `ULVN_TRT_CACHE_DIR`. The very first EfficientNet model takes ~2–3 minutes; subsequent models sharing the same timing cache compile much faster.
    - **Warm startup (cached):** Subsequent startups (including inside Docker when `./cache/trt` is bind-mounted to `/var/cache/ulvn/trt`) load the cached `.engine` in **~1–2 seconds**.
    - **GPU portability:** `.engine` files are tied to the GPU SM architecture and TensorRT version. If you move to a different GPU (e.g. Jetson Orin / RTX 4090 / RTX 5090), simply mount an empty `cache/trt` directory and TensorRT will rebuild engines for that GPU automatically from the same `.onnx` files.
-3. **Verified TensorRT Precision & Latency (FP32 default vs. FP16):**
-   - **`trt_fp16: false` (TensorRT FP32) is the default for `ulvn_local_planner`** because it runs far above the 4 Hz control rate while maintaining near-exact PyTorch parity across **all** GPU generations (Turing `sm_75`, Ampere `sm_80`, Ada, Blackwell):
-     - **ViNT (`vint_ulvn` & `vint_original`):** ~4.3 ms/infer (A100) / ~8 ms (Turing), `max_xy_err <= 1e-4` vs PyTorch.
-     - **NoMaD (`nomad_ulvn` & `nomad_original`, full vision + 10 diffusion steps × 8 samples):** ~13.0 ms/infer (A100) / ~15.8 ms/infer (Turing, **~63 Hz**), `obs_cond` cosine similarity `1.000000`, mean 10-step rollout error `<= 0.001` (`0.000001` on Turing FP32).
-     - **FlowNav (`flownav_original`, EfficientNet-B0 + DINOv2 ViT-S depth prior + 9 Euler ODE steps × 8 samples):** ~12.9 ms/infer (A100 FP32, **~77 Hz**, ~7× faster than ORT CUDA FP32 at ~90.9 ms), `obs_cond` cosine similarity `1.000000`, mean Euler rollout error `<= 0.001` (~11.0 ms/infer in FP16 on Ampere+).
-   - **Pre-Ampere (Turing `sm_75`) FP16 caveat for NoMaD:** On pre-Ampere GPUs, `trt_fp16: true` can degrade NoMaD's EfficientNet-GroupNorm vision encoder (`cond_cos ~0.97`, `cond_err ~4.0`) because early GroupNorm layers reduce `x^2` over 36,864 elements in FP16 and saturate `65504`. On Ampere+ (`sm_80+`), FP16 stays accurate (`cond_cos >= 0.999999`, ~11.6 ms NoMaD / ~2.0 ms ViNT) and can be opted into with `trt_fp16:=true` or `ULVN_TRT_FP16=true` (and tested during export via `--verify-fp16`).
+3. **Verified TensorRT & Vanilla PyTorch FP32 Precision & Throughput (A100 80GB PCIe):**
+   - **`trt_fp16: false` (TensorRT FP32) is enforced by default across ALL modules (`ulvn_planner`, `ulvn_local_planner`, and `ulvn_flownav_planner`)** so every node maintains near-exact PyTorch parity across **all** GPU generations (including Turing `sm_75` RTX 2070, Ampere `sm_80`, Ada, and Blackwell) while running many times faster than the 10 Hz VPR and 4 Hz local-planner control loops:
+     - **MegaLoc `320×320` Global VPR (`ulvn_planner`, target 10 Hz):** `3.57 ms` (**`280.2 Hz`** pure TensorRT FP32; **`17.25 ms` / `58.0 Hz`** full 640×480 PIL + TensorRT FP32 + 200-node BPL & BASS), cosine similarity `0.999997` vs. PyTorch (`14.98 ms` / `66.8 Hz` pure PyTorch GPU).
+     - **ViNT (`vint_ulvn` & `vint_original`, target 4 Hz):** `2.20 ms` (**`454.7 Hz`** pure TensorRT FP32; `15.36 ms` / `65.1 Hz` with 7-frame 640×480 PIL resize) vs. `16.50 ms` (`60.6 Hz` pure; `29.83 ms` / `33.5 Hz` with PIL) in vanilla PyTorch FP32 (`max_xy_err <= 1e-4`).
+     - **NoMaD (`nomad_ulvn` & `nomad_original`, vision + 10 DDPM steps × 8 samples, target 4 Hz):** `12.93–13.55 ms` (**`73.8–77.3 Hz`** pure TensorRT FP32; `22.9–23.1 ms` / `43.2–43.6 Hz` with 5-frame 640×480 PIL resize; ~15.8 ms / 63 Hz on Turing) vs. `69.3–71.1 ms` (`14.1–14.4 Hz` pure; `79.8–81.4 ms` / `12.3–12.5 Hz` with PIL) in vanilla PyTorch FP32 (`obs_cond` cosine similarity `1.000000`, mean rollout error `<= 0.001`).
+     - **FlowNav (`flownav_original`, EfficientNet-B0 + DINOv2 ViT-S depth prior + Euler ODE × 8 samples, target 4 Hz):**
+       - `k_steps=10` (default, 9 Euler steps): `12.67 ms` (**`78.9 Hz`** pure TensorRT FP32; `22.63 ms` / `44.2 Hz` with PIL) vs. `66.03 ms` (`15.1 Hz` pure; `76.44 ms` / `13.1 Hz` with PIL) in vanilla PyTorch FP32 (`obs_cond` cosine similarity `1.000000`, mean Euler rollout error `<= 0.001`).
+       - `k_steps=5` (4 Euler steps): `7.95 ms` (**`125.8 Hz`** pure TensorRT FP32; `17.99 ms` / `55.6 Hz` with PIL) vs. `41.76 ms` (`23.9 Hz` pure) in vanilla PyTorch FP32.
+       - `k_steps=2` (1-step Euler): `5.11 ms` (**`195.5 Hz`** pure TensorRT FP32; `15.18 ms` / `65.9 Hz` with PIL) vs. `27.34 ms` (`36.6 Hz` pure) in vanilla PyTorch FP32.
+   - **Pre-Ampere (Turing `sm_75`) FP16 caveat:** On pre-Ampere GPUs, `trt_fp16: true` degrades EfficientNet-GroupNorm vision encoders (early GroupNorm layers reduce `x^2` over 36,864 elements in FP16 and saturate `65504`) and MegaLoc Sinkhorn `logsumexp`. Keep `trt_fp16=false` (the default) on Turing; on Ampere+ (`sm_80+`), FP16 can optionally be enabled for local planners via `trt_fp16:=true` or `ULVN_TRT_FP16=true`.
 4. **Preventing Silent CPU Fallback:**
    - Pass `ULVN_INFERENCE_BACKEND=tensorrt` (or `inference_backend:=tensorrt`) in production so the node fails fast if `TensorrtExecutionProvider` cannot initialize (e.g. missing GPU passthrough or CUDA/TensorRT shared libraries). `auto` falls back `TensorRT → CUDA → CPU` and logs the active provider at startup.
 
@@ -494,7 +498,7 @@ Goals can also be set at startup via `ros2/src/ulvn_ros2/config/ulvn_planner.yam
 - `onnx_model_path` / `ULVN_ONNX_MODEL_PATH`: explicit ONNX path (otherwise auto-resolved from `models_dir/<vpr_arch>_<W>x<H>.onnx`)
 - `inference_backend` / `ULVN_INFERENCE_BACKEND`: `auto` | `tensorrt` | `cuda` | `cpu` (`tensorrt` fails fast if TensorRT EP is unavailable — no silent CPU fallback)
 - `image_topic` / `ULVN_IMAGE_TOPIC`: live camera topic (default `/camera/image_raw`)
-- `trt_fp16`: `true` | `false` (set `false` for near-bit-exact MegaLoc FP32 descriptors)
+- `trt_fp16` / `ULVN_TRT_FP16`: `false` (default, near-bit-exact MegaLoc FP32 descriptors across Turing/Ampere+) | `true` (optional FP16)
 - `subgoal_publish_mode` / `ULVN_SUBGOAL_PUBLISH_MODE`: `name` (default) | `image` | `both`
 - `n_ahead`: number of hops ahead on the planned path (`2`)
 - `edge_cost`: `unweighted` | `inverse_weight`

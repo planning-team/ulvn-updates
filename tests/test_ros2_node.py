@@ -113,11 +113,13 @@ def test_planner_node_goals_and_lazy_thumbnails(tmp_path: Path, monkeypatch) -> 
     monkeypatch.setenv("ULVN_TOPOGRAPH_PATH", str(topo_path))
     monkeypatch.setenv("ULVN_ONNX_MODEL_PATH", str(tmp_path / "dummy.onnx"))
     monkeypatch.setenv("ULVN_SUBGOAL_PUBLISH_MODE", "name")
+    monkeypatch.delenv("ULVN_TRT_FP16", raising=False)
 
     rclpy.init()
     try:
         with patch("ulvn_ros2.planner_node.OnnxVPRRuntime", _StubVPRRuntime):
             planner = UlvnPlannerNode()
+        assert planner.get_parameter("trt_fp16").value is False
 
         sub_names = []
         reached_msgs = []

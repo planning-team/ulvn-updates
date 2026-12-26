@@ -5,7 +5,7 @@ ulvn_planner_node:
     models_dir: ""
     trt_cache_dir: ""
     inference_backend: "auto"
-    trt_fp16: true
+    trt_fp16: false
     device_id: 0
     image_topic: "/camera/image_raw"
     image_qos_reliability: "best_effort"

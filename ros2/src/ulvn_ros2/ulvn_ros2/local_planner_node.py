@@ -217,7 +217,7 @@ class UlvnLocalPlannerNode(Node):
             f"Loaded local planner model={self.runtime.model_name} (type={self.runtime.model_type}, "
             f"ctx={self.runtime.context_size}, len_traj={self.runtime.len_traj_pred}, "
             f"img_size={self.runtime.image_size}) | subgoal_input_mode={self.subgoal_input_mode} "
-            f"| provider={self.runtime.active_provider}"
+            f"| provider={self.runtime.active_provider} | trt_fp16={trt_fp16}"
         )
 
         # Control params

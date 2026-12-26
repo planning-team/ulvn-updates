@@ -84,7 +84,7 @@ class OnnxVPRRuntime:
         *,
         backend: str = "auto",
         device_id: int = 0,
-        fp16: bool = True,
+        fp16: bool = False,
         trt_cache_dir: Optional[Union[str, Path]] = None,
         warmup: bool = True,
     ) -> None:

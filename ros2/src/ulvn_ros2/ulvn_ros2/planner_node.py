@@ -51,7 +51,8 @@ class UlvnPlannerNode(Node):
         self.declare_parameter("models_dir", os.environ.get("ULVN_MODELS_DIR", "models"))
         self.declare_parameter("trt_cache_dir", os.environ.get("ULVN_TRT_CACHE_DIR", "cache/trt"))
         self.declare_parameter("inference_backend", os.environ.get("ULVN_INFERENCE_BACKEND", "auto"))
-        self.declare_parameter("trt_fp16", True)
+        env_fp16 = os.environ.get("ULVN_TRT_FP16", "false").strip().lower() in ("1", "true", "yes")
+        self.declare_parameter("trt_fp16", env_fp16)
         self.declare_parameter("device_id", 0)
 
         self.declare_parameter(
@@ -117,7 +118,7 @@ class UlvnPlannerNode(Node):
         self.vpr_runtime.validate_against_topograph(meta)
         self.get_logger().info(
             f"Loaded .topograph ({meta.node_count} nodes, arch={meta.vpr_arch}, dim={meta.descriptor_dim}) "
-            f"| ORT provider={self.vpr_runtime.active_provider}"
+            f"| ORT provider={self.vpr_runtime.active_provider} | trt_fp16={trt_fp16}"
         )
 
         self.place_recognition = PlaceRecognition(

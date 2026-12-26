@@ -62,6 +62,11 @@ def generate_launch_description():
                 description="Local planner inference backend (auto|tensorrt|cuda|cpu|pytorch|pytorch_cuda|pytorch_cpu).",
             ),
             DeclareLaunchArgument(
+                "trt_fp16",
+                default_value=os.environ.get("ULVN_TRT_FP16", "false"),
+                description="Enable TensorRT FP16 precision across global and local planners (default false = FP32).",
+            ),
+            DeclareLaunchArgument(
                 "checkpoints_dir",
                 default_value=os.environ.get("ULVN_CHECKPOINTS_DIR", ""),
                 description="Directory containing PyTorch checkpoints when local_inference_backend=pytorch.",
@@ -143,6 +148,7 @@ def generate_launch_description():
                             "models_dir": LaunchConfiguration("models_dir"),
                             "trt_cache_dir": LaunchConfiguration("trt_cache_dir"),
                             "inference_backend": LaunchConfiguration("inference_backend"),
+                            "trt_fp16": LaunchConfiguration("trt_fp16"),
                             "image_topic": LaunchConfiguration("image_topic"),
                             "subgoal_publish_mode": LaunchConfiguration("subgoal_publish_mode"),
                             "goal_node_id": LaunchConfiguration("goal_node_id"),
@@ -165,6 +171,7 @@ def generate_launch_description():
                             "checkpoint_path": LaunchConfiguration("checkpoint_path"),
                             "trt_cache_dir": LaunchConfiguration("trt_cache_dir"),
                             "inference_backend": LaunchConfiguration("local_inference_backend"),
+                            "trt_fp16": LaunchConfiguration("trt_fp16"),
                             "k_steps": LaunchConfiguration("k_steps"),
                             "subgoal_input_mode": LaunchConfiguration("subgoal_input_mode"),
                             "topograph_path": LaunchConfiguration("topograph_path"),
