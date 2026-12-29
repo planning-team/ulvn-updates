@@ -41,6 +41,12 @@ from .pd_controller import (
     clip_angle,
     compute_pd_velocity,
 )
+from .trajectory_controller import (
+    OdomPose,
+    TrajectoryController,
+    TrajectoryControllerConfig,
+    compute_trajectory_velocity,
+)
 from .vpr_runtime import OnnxVPRRuntime, VPRRuntime
 
 __all__ = [
@@ -48,6 +54,7 @@ __all__ = [
     "LocalPlannerPrediction",
     "NodeImageInput",
     "NumpyDiffusionScheduler",
+    "OdomPose",
     "OnnxFlowNavRuntime",
     "OnnxLoGoNavRuntime",
     "OnnxNoMaDRuntime",
@@ -62,9 +69,12 @@ __all__ = [
     "TopographReader",
     "TopographWriter",
     "TopomapData",
+    "TrajectoryController",
+    "TrajectoryControllerConfig",
     "VPRRuntime",
     "clip_angle",
     "compute_pd_velocity",
+    "compute_trajectory_velocity",
     "format_logonav_goal_pose",
     "load_local_planner_runtime",
     "load_topomap",

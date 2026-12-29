@@ -69,6 +69,16 @@ def generate_launch_description():
                 description="Enable TensorRT FP16 precision (default false = FP32).",
             ),
             DeclareLaunchArgument(
+                "center_crop_4_3",
+                default_value=os.environ.get("ULVN_IMAGE_CENTER_CROP", "false"),
+                description="Optional 4:3 center-crop before 96x96 resize (default false preserves full camera FOV).",
+            ),
+            DeclareLaunchArgument(
+                "image_interpolation",
+                default_value=os.environ.get("ULVN_IMAGE_INTERPOLATION", "lanczos"),
+                description="PIL resize filter ('lanczos' | 'bilinear' | 'bicubic').",
+            ),
+            DeclareLaunchArgument(
                 "goal_point_topic",
                 default_value=os.environ.get("ULVN_GOAL_POINT_TOPIC", "/ulvn/goal_point"),
                 description="Input geometry_msgs/PointStamped goal topic (transformed via TF2 into base_frame_id).",
@@ -90,8 +100,8 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument(
                 "goal_reached_dist_m",
-                default_value="0.0",
-                description="Optional auto-stop Euclidean distance threshold in meters (0.0 = disabled).",
+                default_value=os.environ.get("ULVN_GOAL_REACHED_DIST_M", "0.35"),
+                description="Auto-stop Euclidean distance threshold in meters (0.0 = disabled).",
             ),
             DeclareLaunchArgument(
                 "image_topic",
@@ -99,18 +109,48 @@ def generate_launch_description():
                 description="Input RGB/BGR camera topic.",
             ),
             DeclareLaunchArgument(
+                "trajectory_topic",
+                default_value=os.environ.get("ULVN_TRAJECTORY_TOPIC", "/ulvn/local_trajectory"),
+                description="Output nav_msgs/Path 8-waypoint metric trajectory topic.",
+            ),
+            DeclareLaunchArgument(
+                "rate_hz",
+                default_value=os.environ.get("ULVN_LOGONAV_RATE_HZ", "3.33"),
+                description="Context sampling and policy inference rate (Hz; training rate is 3.33 Hz).",
+            ),
+            DeclareLaunchArgument(
+                "frame_rate",
+                default_value=os.environ.get("ULVN_FRAME_RATE", "3.33"),
+                description="Nominal frame rate used when waypoint_scale_mode=max_v_over_rate.",
+            ),
+            DeclareLaunchArgument(
+                "waypoint_scale_mode",
+                default_value=os.environ.get("ULVN_WAYPOINT_SCALE_MODE", "metric_spacing"),
+                description="Waypoint un-normalization ('metric_spacing' | 'max_v_over_rate' for legacy rollback).",
+            ),
+            DeclareLaunchArgument(
+                "waypoint_spacing_m",
+                default_value=os.environ.get("ULVN_WAYPOINT_SPACING_M", "0.125"),
+                description="Metric step scale in meters when waypoint_scale_mode=metric_spacing (LoGoNav training = 0.125).",
+            ),
+            DeclareLaunchArgument(
                 "waypoint_idx",
-                default_value="2",
-                description="Predicted waypoint index (0..7; upstream LoGoNav default is 2).",
+                default_value=os.environ.get("ULVN_WAYPOINT_IDX", "2"),
+                description="Predicted waypoint index for /ulvn/waypoint (0..7; upstream LoGoNav default is 2).",
+            ),
+            DeclareLaunchArgument(
+                "pad_context_on_start",
+                default_value=os.environ.get("ULVN_PAD_CONTEXT_ON_START", "true"),
+                description="Pad initial observation queue on first frame to avoid cold-start delay.",
             ),
             DeclareLaunchArgument(
                 "max_v",
-                default_value=os.environ.get("ULVN_MAX_V", "0.3"),
-                description="Maximum linear speed (m/s) used for metric waypoint scaling.",
+                default_value=os.environ.get("ULVN_MAX_V", "0.45"),
+                description="Maximum linear speed (m/s).",
             ),
             DeclareLaunchArgument(
                 "max_w",
-                default_value=os.environ.get("ULVN_MAX_W", "0.4"),
+                default_value=os.environ.get("ULVN_MAX_W", "0.80"),
                 description="Maximum angular speed (rad/s).",
             ),
             Node(
@@ -132,6 +172,10 @@ def generate_launch_description():
                         "trt_fp16": ParameterValue(
                             LaunchConfiguration("trt_fp16"), value_type=bool
                         ),
+                        "center_crop_4_3": ParameterValue(
+                            LaunchConfiguration("center_crop_4_3"), value_type=bool
+                        ),
+                        "image_interpolation": LaunchConfiguration("image_interpolation"),
                         "goal_point_topic": LaunchConfiguration("goal_point_topic"),
                         "goal_pose_topic": LaunchConfiguration("goal_pose_topic"),
                         "base_frame_id": LaunchConfiguration("base_frame_id"),
@@ -140,8 +184,22 @@ def generate_launch_description():
                             LaunchConfiguration("goal_reached_dist_m"), value_type=float
                         ),
                         "image_topic": LaunchConfiguration("image_topic"),
+                        "trajectory_topic": LaunchConfiguration("trajectory_topic"),
+                        "rate_hz": ParameterValue(
+                            LaunchConfiguration("rate_hz"), value_type=float
+                        ),
+                        "frame_rate": ParameterValue(
+                            LaunchConfiguration("frame_rate"), value_type=float
+                        ),
+                        "waypoint_scale_mode": LaunchConfiguration("waypoint_scale_mode"),
+                        "waypoint_spacing_m": ParameterValue(
+                            LaunchConfiguration("waypoint_spacing_m"), value_type=float
+                        ),
                         "waypoint_idx": ParameterValue(
                             LaunchConfiguration("waypoint_idx"), value_type=int
+                        ),
+                        "pad_context_on_start": ParameterValue(
+                            LaunchConfiguration("pad_context_on_start"), value_type=bool
                         ),
                         "max_v": ParameterValue(
                             LaunchConfiguration("max_v"), value_type=float

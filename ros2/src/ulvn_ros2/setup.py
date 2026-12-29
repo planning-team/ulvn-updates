@@ -27,6 +27,7 @@ setup(
             "ulvn_flownav_planner = ulvn_ros2.flownav_planner_node:main",
             "ulvn_logonav_planner = ulvn_ros2.logonav_planner_node:main",
             "ulvn_pd_controller = ulvn_ros2.pd_controller_node:main",
+            "ulvn_trajectory_controller = ulvn_ros2.trajectory_controller_node:main",
             "ulvn_replay = ulvn_ros2.replay_node:main",
         ],
     },

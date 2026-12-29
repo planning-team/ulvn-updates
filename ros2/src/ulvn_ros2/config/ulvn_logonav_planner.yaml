@@ -10,12 +10,14 @@ ulvn_logonav_planner_node:
     inference_backend: "auto"
     trt_fp16: false
     device_id: 0
+    center_crop_4_3: false
+    image_interpolation: "lanczos"
     goal_point_topic: "/ulvn/goal_point"
     goal_pose_topic: "/ulvn/goal_pose"
     base_frame_id: "base_link"
     goal_heading_mode: "bearing"
     goal_max_dist_m: 30.0
-    goal_reached_dist_m: 0.0
+    goal_reached_dist_m: 0.35
     goal_timeout_sec: 0.0
     tf_timeout_sec: 0.1
     use_latest_tf: true
@@ -23,15 +25,18 @@ ulvn_logonav_planner_node:
     image_qos_reliability: "best_effort"
     reached_goal_topic: "/ulvn/reached_goal"
     waypoint_topic: "/ulvn/waypoint"
+    trajectory_topic: "/ulvn/local_trajectory"
     sampled_actions_topic: "/ulvn/sampled_actions"
     distance_topic: "/ulvn/predicted_distance"
     trajectory_marker_topic: "/ulvn/debug/trajectory_marker"
     local_goal_marker_topic: "/ulvn/debug/local_goal_marker"
-    rate_hz: 4.0
-    max_v: 0.3
-    max_w: 0.4
-    frame_rate: 4.0
+    rate_hz: 3.33
+    max_v: 0.45
+    max_w: 0.80
+    frame_rate: 3.33
+    waypoint_scale_mode: "metric_spacing"
+    waypoint_spacing_m: 0.125
     waypoint_idx: 2
     publish_4d_waypoint: true
-    pad_context_on_start: false
+    pad_context_on_start: true
     stop_on_goal_reached: true

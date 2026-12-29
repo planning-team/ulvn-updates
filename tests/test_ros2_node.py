@@ -28,6 +28,7 @@ from ulvn_ros2.local_planner_node import UlvnLocalPlannerNode  # noqa: E402
 from ulvn_ros2.logonav_planner_node import UlvnLoGoNavPlannerNode  # noqa: E402
 from ulvn_ros2.pd_controller_node import UlvnPDControllerNode  # noqa: E402
 from ulvn_ros2.planner_node import UlvnPlannerNode  # noqa: E402
+from ulvn_ros2.trajectory_controller_node import UlvnTrajectoryControllerNode  # noqa: E402
 
 
 def _make_jpeg(color: tuple[int, int, int], size: tuple[int, int] = (320, 240)) -> bytes:
@@ -952,3 +953,149 @@ def test_logonav_planner_node_real_tensorrt_and_pytorch_parity_in_pixi(monkeypat
 
     diff = np.max(np.abs(np.asarray(outputs_by_backend["tensorrt"]) - np.asarray(outputs_by_backend["pytorch"])))
     assert diff < 1e-3, f"LoGoNav TensorRT vs PyTorch ROS 2 waypoint diff too large: {diff} ({outputs_by_backend})"
+
+
+def test_logonav_planner_and_trajectory_controller_odom_anchoring_and_goal_stop(monkeypatch) -> None:
+    """Verify 8-pose Path publishing, 0.125m decoupled scaling, pad_context_on_start, /odom anchoring, and goal auto-stop."""
+    import math
+    from geometry_msgs.msg import PointStamped, TransformStamped, Twist
+    from nav_msgs.msg import Odometry, Path as RosPath
+    from std_msgs.msg import Bool
+
+    monkeypatch.setenv("ULVN_GOAL_POINT_TOPIC", "/test_goal_traj")
+    monkeypatch.setenv("ULVN_BASE_FRAME_ID", "base_link")
+    monkeypatch.setenv("ULVN_CMD_VEL_TOPIC", "/cmd_vel_traj_test")
+    monkeypatch.setenv("ULVN_ODOM_TOPIC", "/odom_traj_test")
+    monkeypatch.setenv("ULVN_MAX_V", "0.60")
+    monkeypatch.setenv("ULVN_MAX_W", "0.80")
+    monkeypatch.setenv("ULVN_WAYPOINT_SCALE_MODE", "metric_spacing")
+    monkeypatch.setenv("ULVN_WAYPOINT_SPACING_M", "0.125")
+    monkeypatch.setenv("ULVN_PAD_CONTEXT_ON_START", "true")
+    monkeypatch.setenv("ULVN_GOAL_REACHED_DIST_M", "0.35")
+
+    stub = _StubLoGoNavRuntime()
+
+    rclpy.init()
+    try:
+        with patch("ulvn_ros2.logonav_planner_node.load_local_planner_runtime", return_value=stub):
+            logonav_node = UlvnLoGoNavPlannerNode()
+        traj_ctrl_node = UlvnTrajectoryControllerNode()
+
+        paths: list[RosPath] = []
+        twists: list[tuple[float, float]] = []
+        reached_msgs: list[bool] = []
+        io_node = rclpy.create_node("test_traj_ctrl_io")
+        odom_pub = io_node.create_publisher(Odometry, "/odom_traj_test", 10)
+        io_node.create_subscription(RosPath, "/ulvn/local_trajectory", lambda m: paths.append(m), 10)
+        io_node.create_subscription(
+            Twist,
+            "/cmd_vel_traj_test",
+            lambda m: twists.append((float(m.linear.x), float(m.angular.z))),
+            10,
+        )
+        io_node.create_subscription(Bool, "/ulvn/reached_goal", lambda m: reached_msgs.append(bool(m.data)), 10)
+
+        def spin_all(n: int = 8) -> None:
+            for _ in range(n):
+                rclpy.spin_once(logonav_node, timeout_sec=0.01)
+                rclpy.spin_once(traj_ctrl_node, timeout_sec=0.01)
+                rclpy.spin_once(io_node, timeout_sec=0.01)
+
+        def pub_odom(x: float, y: float, yaw: float, stamp_msg) -> None:
+            od = Odometry()
+            od.header.stamp = stamp_msg
+            od.header.frame_id = "odom"
+            od.child_frame_id = "base_link"
+            od.pose.pose.position.x = float(x)
+            od.pose.pose.position.y = float(y)
+            od.pose.pose.orientation.z = math.sin(0.5 * yaw)
+            od.pose.pose.orientation.w = math.cos(0.5 * yaw)
+            odom_pub.publish(od)
+
+        spin_all(6)
+        stamp = io_node.get_clock().now().to_msg()
+        pub_odom(0.0, 0.0, 0.0, stamp)
+        spin_all(6)
+
+        # Identity odom -> base_link TF, goal at (+2.0, +0.5) in odom (left forward)
+        tf_msg = TransformStamped()
+        tf_msg.header.stamp = stamp
+        tf_msg.header.frame_id = "base_link"
+        tf_msg.child_frame_id = "odom"
+        tf_msg.transform.rotation.w = 1.0
+        logonav_node.tf_buffer.set_transform(tf_msg, "test_authority")
+
+        pt_msg = PointStamped()
+        pt_msg.header.stamp = stamp
+        pt_msg.header.frame_id = "odom"
+        pt_msg.point.x = 2.0
+        pt_msg.point.y = 0.5
+        logonav_node._on_goal_point(pt_msg)
+
+        # With pad_context_on_start=True, a SINGLE camera frame immediately produces an 8-pose Path!
+        logonav_node._on_image(pil_to_ros_image(Image.new("RGB", (320, 180), (60, 90, 120)), stamp))
+        logonav_node._on_timer()
+        spin_all(8)
+        assert len(paths) >= 1
+        assert len(paths[-1].poses) == 8
+        # Verify metric_spacing=0.125 decoupled from max_v=0.60: final raw x = 2.0 * 4.0 = 8.0 -> 8.0 * 0.125 = 1.0 m
+        assert paths[-1].poses[-1].pose.position.x == pytest.approx(1.0, abs=1e-4)
+
+        twists.clear()
+        traj_ctrl_node._on_timer()
+        spin_all(6)
+        assert len(twists) >= 1
+        v_initial, w_initial = twists[-1]
+        assert v_initial > 0.20
+        assert w_initial > 0.10
+
+        # As /odom rotates left toward the trajectory (+14 deg), closed-loop angular command decreases
+        stamp2 = io_node.get_clock().now().to_msg()
+        pub_odom(0.08, 0.01, math.atan2(0.5, 2.0), stamp2)
+        spin_all(6)
+        twists.clear()
+        traj_ctrl_node._on_timer()
+        spin_all(6)
+        _, w_aligned = twists[-1]
+        assert abs(w_aligned) < abs(w_initial)
+
+        # Goal within goal_reached_dist_m=0.35 triggers automatic goal stop (empty Path + reached_goal=True + Twist=0)
+        pt_close = PointStamped()
+        pt_close.header.stamp = stamp2
+        pt_close.header.frame_id = "base_link"
+        pt_close.point.x = 0.20
+        pt_close.point.y = 0.05
+        logonav_node._on_goal_point(pt_close)
+        logonav_node._on_image(pil_to_ros_image(Image.new("RGB", (320, 180), (60, 90, 120)), stamp2))
+        logonav_node._on_timer()
+        spin_all(8)
+        traj_ctrl_node._on_timer()
+        spin_all(8)
+        assert any(reached_msgs)
+        assert twists[-1] == (0.0, 0.0)
+
+        io_node.destroy_node()
+        traj_ctrl_node.destroy_node()
+        logonav_node.destroy_node()
+    finally:
+        rclpy.shutdown()
+
+
+def test_logonav_and_trajectory_launch_descriptions() -> None:
+    """Ensure all updated/added ROS 2 launch files load cleanly without syntax or substitution errors."""
+    import importlib.util
+
+    launch_dir = ROS2_PKG_ROOT / "launch"
+    for fname in (
+        "ulvn_trajectory_controller.launch.py",
+        "ulvn_logonav_planner.launch.py",
+        "ulvn_logonav_navigation.launch.py",
+        "ulvn_pd_controller.launch.py",
+    ):
+        fpath = launch_dir / fname
+        spec = importlib.util.spec_from_file_location(fpath.stem, fpath)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        ld = mod.generate_launch_description()
+        assert len(ld.entities) > 0

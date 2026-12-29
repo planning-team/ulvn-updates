@@ -1,0 +1,35 @@
+ulvn_trajectory_controller_node:
+  ros__parameters:
+    trajectory_topic: "/ulvn/local_trajectory"
+    waypoint_topic: "/ulvn/waypoint"
+    enable_waypoint_fallback: true
+    odom_topic: "/odom"
+    odom_qos_reliability: "best_effort"
+    reached_goal_topic: "/ulvn/reached_goal"
+    cmd_vel_topic: "/cmd_vel"
+    lookahead_marker_topic: "/ulvn/debug/lookahead_marker"
+    base_frame_id: "base_link"
+    rate_hz: 25.0
+    max_v: 0.45
+    max_w: 0.80
+    step_dt_sec: 0.30
+    nominal_step_dist_m: 0.14
+    target_mode: "lookahead"
+    lookahead_dist_m: 0.42
+    waypoint_idx: 2
+    speed_horizon_idx: 2
+    speed_mode: "proportional"
+    min_speed_scale: 0.0
+    heading_blend: 0.35
+    use_pose_heading: true
+    use_odom_anchoring: true
+    max_odom_age_sec: 2.0
+    trajectory_timeout_sec: 1.0
+    preserve_curvature: true
+    pivot_angle_rad: 0.35
+    pivot_speed_floor: 0.20
+    angular_smoothing_alpha: 0.0
+    stop_on_goal_reached: true
+    publish_zero_when_idle: true
+    reverse_mode: false
+    eps: 1.0e-8

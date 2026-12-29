@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections import OrderedDict, deque
 from pathlib import Path
@@ -9,7 +10,8 @@ from typing import Deque, Optional
 
 import numpy as np
 import rclpy
-from geometry_msgs.msg import Point
+from geometry_msgs.msg import Point, PoseStamped
+from nav_msgs.msg import Path as RosPath
 from PIL import Image
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
@@ -133,6 +135,10 @@ class UlvnLocalPlannerNode(Node):
         self.declare_parameter("reached_goal_topic", "/ulvn/reached_goal")
 
         self.declare_parameter("waypoint_topic", "/ulvn/waypoint")
+        self.declare_parameter(
+            "trajectory_topic",
+            os.environ.get("ULVN_TRAJECTORY_TOPIC", "/ulvn/local_trajectory"),
+        )
         self.declare_parameter("sampled_actions_topic", "/ulvn/sampled_actions")
         self.declare_parameter("distance_topic", "/ulvn/predicted_distance")
         self.declare_parameter("trajectory_marker_topic", "/ulvn/debug/trajectory_marker")
@@ -250,6 +256,9 @@ class UlvnLocalPlannerNode(Node):
         # Publishers
         self.waypoint_pub = self.create_publisher(
             Float32MultiArray, str(self.get_parameter("waypoint_topic").value), 10
+        )
+        self.trajectory_pub = self.create_publisher(
+            RosPath, str(self.get_parameter("trajectory_topic").value), 10
         )
         self.sampled_actions_pub = self.create_publisher(
             Float32MultiArray, str(self.get_parameter("sampled_actions_topic").value), 10
@@ -392,6 +401,31 @@ class UlvnLocalPlannerNode(Node):
             marker.points.append(p)
         return marker
 
+    def _build_path_msg(self, raw_traj: np.ndarray, metric_scale: float, stamp) -> RosPath:
+        path = RosPath()
+        path.header.frame_id = self.base_frame_id
+        path.header.stamp = stamp
+        prev_x, prev_y = 0.0, 0.0
+        for k in range(raw_traj.shape[0]):
+            xk = float(raw_traj[k, 0]) * metric_scale
+            yk = float(raw_traj[k, 1]) * metric_scale
+            if raw_traj.shape[1] >= 4:
+                hx, hy = float(raw_traj[k, 2]), float(raw_traj[k, 3])
+                yaw = math.atan2(hy, hx) if (abs(hx) > 1e-12 or abs(hy) > 1e-12) else math.atan2(yk - prev_y, xk - prev_x)
+            else:
+                yaw = math.atan2(yk - prev_y, xk - prev_x)
+            ps = PoseStamped()
+            ps.header.frame_id = self.base_frame_id
+            ps.header.stamp = stamp
+            ps.pose.position.x = xk
+            ps.pose.position.y = yk
+            ps.pose.position.z = 0.0
+            ps.pose.orientation.z = math.sin(0.5 * yaw)
+            ps.pose.orientation.w = math.cos(0.5 * yaw)
+            path.poses.append(ps)
+            prev_x, prev_y = xk, yk
+        return path
+
     def _on_timer(self) -> None:
         if not self._has_new_image or self._latest_image_msg is None:
             return
@@ -408,6 +442,10 @@ class UlvnLocalPlannerNode(Node):
 
         if self.stop_on_goal_reached and self.goal_reached:
             self.waypoint_pub.publish(Float32MultiArray(data=[0.0, 0.0]))
+            empty_path = RosPath()
+            empty_path.header.frame_id = self.base_frame_id
+            empty_path.header.stamp = msg.header.stamp
+            self.trajectory_pub.publish(empty_path)
             return
 
         if self._current_subgoal_pil is None:
@@ -433,6 +471,13 @@ class UlvnLocalPlannerNode(Node):
         self.waypoint_pub.publish(
             Float32MultiArray(data=[float(chosen_waypoint[0]), float(chosen_waypoint[1])])
         )
+        raw_for_path = (
+            pred.raw_actions[0]
+            if (pred.raw_actions is not None and pred.raw_actions.ndim == 3 and pred.raw_actions.shape[0] > 0)
+            else actions[0]
+        )
+        path_scale = metric_scale if self.runtime.normalize else 1.0
+        self.trajectory_pub.publish(self._build_path_msg(raw_for_path, path_scale, msg.header.stamp))
         flat_action = actions[0].reshape(-1).astype(np.float32)
         self.sampled_actions_pub.publish(
             Float32MultiArray(data=[0.0, *[float(v) for v in flat_action]])

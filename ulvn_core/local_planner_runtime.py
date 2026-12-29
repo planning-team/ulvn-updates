@@ -213,20 +213,60 @@ def _create_ort_session(
     return session, active
 
 
+_PIL_RESAMPLE_MODES: Dict[str, Any] = {
+    "bilinear": Image.Resampling.BILINEAR,
+    "bicubic": Image.Resampling.BICUBIC,
+    "lanczos": Image.Resampling.LANCZOS,
+    "nearest": Image.Resampling.NEAREST,
+}
+
+
+def _crop_pil_to_aspect(pil_img: Image.Image, aspect_ratio: float = 4.0 / 3.0) -> Image.Image:
+    w, h = pil_img.size
+    if w <= 0 or h <= 0:
+        return pil_img
+    cur_ratio = float(w) / float(h)
+    if abs(cur_ratio - aspect_ratio) <= 1e-3:
+        return pil_img
+    if cur_ratio > aspect_ratio:
+        new_w = max(1, int(round(h * aspect_ratio)))
+        left = (w - new_w) // 2
+        return pil_img.crop((left, 0, left + new_w, h))
+    new_h = max(1, int(round(w / aspect_ratio)))
+    top = (h - new_h) // 2
+    return pil_img.crop((0, top, w, top + new_h))
+
+
 def _preprocess_pil_stack(
     pil_images: Sequence[Image.Image],
     image_size: Tuple[int, int],
     mean: np.ndarray,
     std: np.ndarray,
+    *,
+    center_crop_4_3: bool = False,
+    resize_interpolation: str = "bilinear",
 ) -> np.ndarray:
     """Convert PIL image list to channel-concatenated NCHW float32 [1, 3*K, H, W]."""
+
+    interp_key = str(resize_interpolation or "bilinear").strip().lower()
+    if interp_key not in _PIL_RESAMPLE_MODES:
+        raise ValueError(
+            f"Unsupported resize_interpolation={resize_interpolation!r}; "
+            f"expected one of {sorted(_PIL_RESAMPLE_MODES)}"
+        )
+    resample = _PIL_RESAMPLE_MODES[interp_key]
 
     chw_list = []
     for pil_img in pil_images:
         img = pil_img.convert("RGB")
+        if center_crop_4_3:
+            img = _crop_pil_to_aspect(img, 4.0 / 3.0)
         if img.size != image_size:
-            # Matches PIL default resize behavior in inference_utils.vint_nomad.transform_images
-            img = img.resize(image_size)
+            if interp_key == "bilinear":
+                # Matches PIL default resize behavior in inference_utils.vint_nomad.transform_images
+                img = img.resize(image_size)
+            else:
+                img = img.resize(image_size, resample)
         arr = np.asarray(img, dtype=np.float32) / 255.0
         arr = (arr - mean) / std
         chw_list.append(np.transpose(arr, (2, 0, 1)))
@@ -920,6 +960,8 @@ class OnnxLoGoNavRuntime:
         trt_cache_dir: Optional[Union[str, Path]] = None,
         goal_heading_mode: Optional[str] = None,
         goal_max_dist_m: Optional[float] = None,
+        center_crop_4_3: bool = False,
+        resize_interpolation: str = "bilinear",
         warmup: bool = True,
     ) -> None:
         manifest_path, sidecar = _resolve_manifest(manifest_or_onnx_path)
@@ -943,6 +985,13 @@ class OnnxLoGoNavRuntime:
         self.goal_heading_mode: str = str(
             goal_heading_mode or sidecar.get("goal_heading_mode", "bearing")
         ).strip().lower()
+        self.center_crop_4_3: bool = bool(center_crop_4_3)
+        self.resize_interpolation: str = str(resize_interpolation or "bilinear").strip().lower()
+        if self.resize_interpolation not in _PIL_RESAMPLE_MODES:
+            raise ValueError(
+                f"Unsupported resize_interpolation={resize_interpolation!r}; "
+                f"expected one of {sorted(_PIL_RESAMPLE_MODES)}"
+            )
         self.mean = np.asarray(sidecar.get("mean", [0.485, 0.456, 0.406]), dtype=np.float32).reshape(1, 1, 3)
         self.std = np.asarray(sidecar.get("std", [0.229, 0.224, 0.225]), dtype=np.float32).reshape(1, 1, 3)
 
@@ -1024,7 +1073,14 @@ class OnnxLoGoNavRuntime:
         expected = self.context_size + 1
         if len(obs_images) != expected:
             raise ValueError(f"LoGoNav expects {expected} context images, got {len(obs_images)}")
-        obs_tensor = _preprocess_pil_stack(obs_images, self.image_size, self.mean, self.std)
+        obs_tensor = _preprocess_pil_stack(
+            obs_images,
+            self.image_size,
+            self.mean,
+            self.std,
+            center_crop_4_3=self.center_crop_4_3,
+            resize_interpolation=self.resize_interpolation,
+        )
         goal_pose, dist_m = self.format_goal_pose(
             goal_xy_m,
             goal_yaw_rad=goal_yaw_rad,
@@ -1049,7 +1105,14 @@ class OnnxLoGoNavRuntime:
             expected = self.context_size + 1
             if len(obs_images) != expected:
                 raise ValueError(f"LoGoNav expects {expected} context images, got {len(obs_images)}")
-            obs_tensor = _preprocess_pil_stack(obs_images, self.image_size, self.mean, self.std)
+            obs_tensor = _preprocess_pil_stack(
+                obs_images,
+                self.image_size,
+                self.mean,
+                self.std,
+                center_crop_4_3=self.center_crop_4_3,
+                resize_interpolation=self.resize_interpolation,
+            )
             gp_arr = np.asarray(goal_pose, dtype=np.float32).reshape(1, 4)
             return self.predict_tensors(obs_tensor, gp_arr)
         if goal_xy_m is None:
@@ -1206,6 +1269,8 @@ class PytorchLocalPlannerRuntime:
         k_steps: Optional[int] = None,
         goal_heading_mode: Optional[str] = None,
         goal_max_dist_m: Optional[float] = None,
+        center_crop_4_3: bool = False,
+        resize_interpolation: str = "bilinear",
         default_num_samples: int = 8,
         warmup: bool = True,
     ) -> None:
@@ -1277,6 +1342,13 @@ class PytorchLocalPlannerRuntime:
         self.metric_waypoint_spacing: float = float(cfg.get("metric_waypoint_spacing", 0.25))
         self.goal_max_dist_m: float = float(cfg.get("goal_max_dist_m", 30.0))
         self.goal_heading_mode: str = str(cfg.get("goal_heading_mode", "bearing")).strip().lower()
+        self.center_crop_4_3: bool = bool(center_crop_4_3)
+        self.resize_interpolation: str = str(resize_interpolation or "bilinear").strip().lower()
+        if self.resize_interpolation not in _PIL_RESAMPLE_MODES:
+            raise ValueError(
+                f"Unsupported resize_interpolation={resize_interpolation!r}; "
+                f"expected one of {sorted(_PIL_RESAMPLE_MODES)}"
+            )
         self.mean = IMAGENET_MEAN
         self.std = IMAGENET_STD
         self.active_provider = f"PyTorchCUDA ({device})" if device.type == "cuda" else "PyTorchCPU"
@@ -1357,7 +1429,14 @@ class PytorchLocalPlannerRuntime:
         expected = self.context_size + 1
         if len(obs_images) != expected:
             raise ValueError(f"{self.model_name} expects {expected} context images, got {len(obs_images)}")
-        obs_tensor = _preprocess_pil_stack(obs_images, self.image_size, self.mean, self.std)
+        obs_tensor = _preprocess_pil_stack(
+            obs_images,
+            self.image_size,
+            self.mean,
+            self.std,
+            center_crop_4_3=self.center_crop_4_3,
+            resize_interpolation=self.resize_interpolation,
+        )
         goal_pose, dist_m = self.format_goal_pose(
             goal_xy_m,
             goal_yaw_rad=goal_yaw_rad,
@@ -1385,7 +1464,14 @@ class PytorchLocalPlannerRuntime:
                 expected = self.context_size + 1
                 if len(obs_images) != expected:
                     raise ValueError(f"{self.model_name} expects {expected} context images, got {len(obs_images)}")
-                obs_tensor = _preprocess_pil_stack(obs_images, self.image_size, self.mean, self.std)
+                obs_tensor = _preprocess_pil_stack(
+                    obs_images,
+                    self.image_size,
+                    self.mean,
+                    self.std,
+                    center_crop_4_3=self.center_crop_4_3,
+                    resize_interpolation=self.resize_interpolation,
+                )
                 gp_arr = np.asarray(goal_pose, dtype=np.float32).reshape(1, 4)
                 return self.predict_tensors(obs_tensor, gp_arr)
             if goal_xy_m is None:
@@ -1429,6 +1515,8 @@ def load_local_planner_runtime(
     k_steps: Optional[int] = None,
     goal_heading_mode: Optional[str] = None,
     goal_max_dist_m: Optional[float] = None,
+    center_crop_4_3: bool = False,
+    resize_interpolation: str = "bilinear",
     checkpoint_path: Optional[Union[str, Path]] = None,
     model_config_path: Optional[Union[str, Path]] = None,
     checkpoints_dir: Optional[Union[str, Path]] = None,
@@ -1459,6 +1547,8 @@ def load_local_planner_runtime(
             k_steps=k_steps,
             goal_heading_mode=goal_heading_mode,
             goal_max_dist_m=goal_max_dist_m,
+            center_crop_4_3=center_crop_4_3,
+            resize_interpolation=resize_interpolation,
             default_num_samples=default_num_samples,
             warmup=warmup,
         )
@@ -1507,6 +1597,8 @@ def load_local_planner_runtime(
             trt_cache_dir=trt_cache_dir,
             goal_heading_mode=goal_heading_mode,
             goal_max_dist_m=goal_max_dist_m,
+            center_crop_4_3=center_crop_4_3,
+            resize_interpolation=resize_interpolation,
             warmup=warmup,
         )
     raise ValueError(f"Unsupported local planner model_type in {manifest_path}: {model_type!r}")

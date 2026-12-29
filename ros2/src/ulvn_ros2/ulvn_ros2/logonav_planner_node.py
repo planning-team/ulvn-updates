@@ -10,6 +10,7 @@ from typing import Deque, Optional, Tuple
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Point, PointStamped, PoseStamped
+from nav_msgs.msg import Path as RosPath
 from PIL import Image
 from rclpy.duration import Duration
 from rclpy.node import Node
@@ -30,6 +31,8 @@ from ulvn_ros2.local_planner_node import (
     _resolve_trt_cache_dir,
 )
 
+VALID_WAYPOINT_SCALE_MODES = ("metric_spacing", "max_v_over_rate")
+
 
 def _quat_to_yaw(qx: float, qy: float, qz: float, qw: float) -> float:
     """Extract planar yaw angle (radians, CCW around +Z) from a quaternion."""
@@ -39,8 +42,15 @@ def _quat_to_yaw(qx: float, qy: float, qz: float, qw: float) -> float:
     return math.atan2(siny_cosp, cosy_cosp)
 
 
+def _env_bool(key: str, default: bool) -> bool:
+    raw = os.environ.get(key, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
 class UlvnLoGoNavPlannerNode(Node):
-    """ROS 2 LoGoNav planner consuming RGB frames + TF2-transformed PointStamped goals to publish waypoints."""
+    """ROS 2 LoGoNav planner consuming RGB frames + TF2-transformed PointStamped goals to publish trajectories & waypoints."""
 
     def __init__(self) -> None:
         super().__init__("ulvn_logonav_planner_node")
@@ -62,9 +72,19 @@ class UlvnLoGoNavPlannerNode(Node):
             "inference_backend",
             os.environ.get("ULVN_LOCAL_INFERENCE_BACKEND", os.environ.get("ULVN_INFERENCE_BACKEND", "auto")),
         )
-        env_fp16 = os.environ.get("ULVN_TRT_FP16", "false").strip().lower() in ("1", "true", "yes")
+        env_fp16 = _env_bool("ULVN_TRT_FP16", False)
         self.declare_parameter("trt_fp16", env_fp16)
         self.declare_parameter("device_id", 0)
+
+        # Configurable image preprocessing options (defaults preserve uncropped camera FOV)
+        self.declare_parameter(
+            "center_crop_4_3",
+            _env_bool("ULVN_IMAGE_CENTER_CROP", False),
+        )
+        self.declare_parameter(
+            "image_interpolation",
+            os.environ.get("ULVN_IMAGE_INTERPOLATION", "bilinear"),
+        )
 
         # LoGoNav goal conditioning & TF2 parameters
         self.declare_parameter(
@@ -84,7 +104,10 @@ class UlvnLoGoNavPlannerNode(Node):
             os.environ.get("ULVN_LOGONAV_GOAL_HEADING_MODE", "bearing"),
         )
         self.declare_parameter("goal_max_dist_m", 30.0)
-        self.declare_parameter("goal_reached_dist_m", 0.0)
+        self.declare_parameter(
+            "goal_reached_dist_m",
+            float(os.environ.get("ULVN_GOAL_REACHED_DIST_M", "0.0")),
+        )
         self.declare_parameter("goal_timeout_sec", 0.0)
         self.declare_parameter("tf_timeout_sec", 0.1)
         self.declare_parameter("use_latest_tf", True)
@@ -96,20 +119,47 @@ class UlvnLoGoNavPlannerNode(Node):
         )
         self.declare_parameter("image_qos_reliability", "best_effort")
         self.declare_parameter("reached_goal_topic", "/ulvn/reached_goal")
-        self.declare_parameter("waypoint_topic", os.environ.get("ULVN_WAYPOINT_TOPIC", "/ulvn/waypoint"))
+        self.declare_parameter(
+            "waypoint_topic",
+            os.environ.get("ULVN_WAYPOINT_TOPIC", "/ulvn/waypoint"),
+        )
+        self.declare_parameter(
+            "trajectory_topic",
+            os.environ.get("ULVN_TRAJECTORY_TOPIC", "/ulvn/local_trajectory"),
+        )
         self.declare_parameter("sampled_actions_topic", "/ulvn/sampled_actions")
         self.declare_parameter("distance_topic", "/ulvn/predicted_distance")
         self.declare_parameter("trajectory_marker_topic", "/ulvn/debug/trajectory_marker")
         self.declare_parameter("local_goal_marker_topic", "/ulvn/debug/local_goal_marker")
 
-        # Robot & control parameters
-        self.declare_parameter("rate_hz", 4.0)
-        self.declare_parameter("max_v", float(os.environ.get("ULVN_MAX_V", "0.3")))
-        self.declare_parameter("max_w", float(os.environ.get("ULVN_MAX_W", "0.4")))
-        self.declare_parameter("frame_rate", 4.0)
-        self.declare_parameter("waypoint_idx", 2)
+        # Robot, timing & waypoint scaling parameters (all configurable for instant rollback)
+        self.declare_parameter(
+            "rate_hz",
+            float(os.environ.get("ULVN_LOGONAV_RATE_HZ", "3.33")),
+        )
+        self.declare_parameter("max_v", float(os.environ.get("ULVN_MAX_V", "0.45")))
+        self.declare_parameter("max_w", float(os.environ.get("ULVN_MAX_W", "0.80")))
+        self.declare_parameter(
+            "frame_rate",
+            float(os.environ.get("ULVN_FRAME_RATE", "3.33")),
+        )
+        self.declare_parameter(
+            "waypoint_scale_mode",
+            os.environ.get("ULVN_WAYPOINT_SCALE_MODE", "metric_spacing"),
+        )
+        self.declare_parameter(
+            "waypoint_spacing_m",
+            float(os.environ.get("ULVN_WAYPOINT_SPACING_M", "0.125")),
+        )
+        self.declare_parameter(
+            "waypoint_idx",
+            int(os.environ.get("ULVN_WAYPOINT_IDX", "2")),
+        )
         self.declare_parameter("publish_4d_waypoint", True)
-        self.declare_parameter("pad_context_on_start", False)
+        self.declare_parameter(
+            "pad_context_on_start",
+            _env_bool("ULVN_PAD_CONTEXT_ON_START", False),
+        )
         self.declare_parameter("stop_on_goal_reached", True)
 
         # Resolve and load LoGoNav runtime (TensorRT/ONNX or vanilla PyTorch)
@@ -137,6 +187,11 @@ class UlvnLoGoNavPlannerNode(Node):
         trt_fp16 = bool(self.get_parameter("trt_fp16").value)
         device_id = int(self.get_parameter("device_id").value)
         trt_cache_dir = _resolve_trt_cache_dir(str(self.get_parameter("trt_cache_dir").value))
+        self.center_crop_4_3 = bool(self.get_parameter("center_crop_4_3").value)
+        self.image_interpolation = (
+            str(self.get_parameter("image_interpolation").value).strip().lower()
+            or "bilinear"
+        )
         self.goal_heading_mode = str(self.get_parameter("goal_heading_mode").value).strip().lower()
         if self.goal_heading_mode not in ("bearing", "zero"):
             raise ValueError(
@@ -153,6 +208,8 @@ class UlvnLoGoNavPlannerNode(Node):
             trt_cache_dir=trt_cache_dir,
             goal_heading_mode=self.goal_heading_mode,
             goal_max_dist_m=self.goal_max_dist_m,
+            center_crop_4_3=self.center_crop_4_3,
+            resize_interpolation=self.image_interpolation,
             checkpoint_path=ckpt_path_str,
             model_config_path=cfg_path_str,
             checkpoints_dir=checkpoints_dir,
@@ -173,16 +230,31 @@ class UlvnLoGoNavPlannerNode(Node):
         self.max_v = float(self.get_parameter("max_v").value)
         self.max_w = float(self.get_parameter("max_w").value)
         self.frame_rate = max(0.1, float(self.get_parameter("frame_rate").value))
+        self.waypoint_scale_mode = (
+            str(self.get_parameter("waypoint_scale_mode").value).strip().lower()
+        )
+        if self.waypoint_scale_mode not in VALID_WAYPOINT_SCALE_MODES:
+            raise ValueError(
+                f"Invalid waypoint_scale_mode={self.waypoint_scale_mode!r}; "
+                f"expected one of {VALID_WAYPOINT_SCALE_MODES}."
+            )
+        self.waypoint_spacing_m = float(self.get_parameter("waypoint_spacing_m").value)
+        if self.waypoint_spacing_m <= 0.0:
+            raise ValueError(f"waypoint_spacing_m must be > 0, got {self.waypoint_spacing_m}")
         self.waypoint_idx = int(self.get_parameter("waypoint_idx").value)
         self.publish_4d_waypoint = bool(self.get_parameter("publish_4d_waypoint").value)
         self.pad_context_on_start = bool(self.get_parameter("pad_context_on_start").value)
         self.stop_on_goal_reached = bool(self.get_parameter("stop_on_goal_reached").value)
 
+        rate_hz = max(0.1, float(self.get_parameter("rate_hz").value))
         self.get_logger().info(
             f"Loaded LoGoNav model={self.runtime.model_name} (ctx={self.runtime.context_size}, "
             f"len_traj={self.runtime.len_traj_pred}, img_size={self.runtime.image_size}, "
-            f"base_frame={self.base_frame_id}, heading_mode={self.goal_heading_mode}) "
-            f"| provider={self.runtime.active_provider} | trt_fp16={trt_fp16}"
+            f"rate={rate_hz:.2f}Hz, scale_mode={self.waypoint_scale_mode}, "
+            f"spacing={self.waypoint_spacing_m:.3f}m, base_frame={self.base_frame_id}, "
+            f"heading_mode={self.goal_heading_mode}, goal_stop={self.goal_reached_dist_m:.2f}m, "
+            f"pad_start={self.pad_context_on_start}, crop43={self.center_crop_4_3}, "
+            f"interp={self.image_interpolation}) | provider={self.runtime.active_provider} | trt_fp16={trt_fp16}"
         )
 
         # TF2 buffer & listener
@@ -203,6 +275,9 @@ class UlvnLoGoNavPlannerNode(Node):
         # Publishers
         self.waypoint_pub = self.create_publisher(
             Float32MultiArray, str(self.get_parameter("waypoint_topic").value), 10
+        )
+        self.trajectory_pub = self.create_publisher(
+            RosPath, str(self.get_parameter("trajectory_topic").value), 10
         )
         self.sampled_actions_pub = self.create_publisher(
             Float32MultiArray, str(self.get_parameter("sampled_actions_topic").value), 10
@@ -246,16 +321,63 @@ class UlvnLoGoNavPlannerNode(Node):
             Bool, str(self.get_parameter("reached_goal_topic").value), self._on_reached_goal, 10
         )
 
-        rate_hz = max(0.1, float(self.get_parameter("rate_hz").value))
         self.timer = self.create_timer(1.0 / rate_hz, self._on_timer)
 
     def _now_sec(self) -> float:
         return float(self.get_clock().now().nanoseconds) * 1e-9
 
+    def _compute_metric_scale(self) -> float:
+        if not self.runtime.normalize:
+            return 1.0
+        if self.waypoint_scale_mode == "metric_spacing":
+            return float(self.waypoint_spacing_m)
+        return float(self.max_v / self.frame_rate)
+
     def _zero_waypoint_msg(self) -> Float32MultiArray:
         if self.publish_4d_waypoint:
             return Float32MultiArray(data=[0.0, 0.0, 1.0, 0.0])
         return Float32MultiArray(data=[0.0, 0.0])
+
+    def _empty_path_msg(self, stamp) -> RosPath:
+        path = RosPath()
+        path.header.frame_id = self.base_frame_id
+        path.header.stamp = stamp
+        return path
+
+    def _build_path_msg(self, raw_traj: np.ndarray, metric_scale: float, stamp) -> RosPath:
+        path = RosPath()
+        path.header.frame_id = self.base_frame_id
+        path.header.stamp = stamp
+
+        prev_x, prev_y = 0.0, 0.0
+        for k in range(raw_traj.shape[0]):
+            xk = float(raw_traj[k, 0]) * metric_scale
+            yk = float(raw_traj[k, 1]) * metric_scale
+            if raw_traj.shape[1] >= 4:
+                hx = float(raw_traj[k, 2])
+                hy = float(raw_traj[k, 3])
+                if abs(hx) < 1e-12 and abs(hy) < 1e-12:
+                    yaw = math.atan2(yk - prev_y, xk - prev_x)
+                else:
+                    yaw = math.atan2(hy, hx)
+            else:
+                yaw = math.atan2(yk - prev_y, xk - prev_x)
+
+            ps = PoseStamped()
+            ps.header.frame_id = self.base_frame_id
+            ps.header.stamp = stamp
+            ps.pose.position.x = xk
+            ps.pose.position.y = yk
+            ps.pose.position.z = 0.0
+            ps.pose.orientation.z = math.sin(0.5 * yaw)
+            ps.pose.orientation.w = math.cos(0.5 * yaw)
+            path.poses.append(ps)
+            prev_x, prev_y = xk, yk
+        return path
+
+    def _publish_zero_stop(self, stamp) -> None:
+        self.waypoint_pub.publish(self._zero_waypoint_msg())
+        self.trajectory_pub.publish(self._empty_path_msg(stamp))
 
     def _on_image(self, msg: RosImage) -> None:
         self._latest_image_msg = msg
@@ -272,6 +394,7 @@ class UlvnLoGoNavPlannerNode(Node):
         if self._auto_goal_reached:
             self._auto_goal_reached = False
             self.goal_reached = False
+            self.reached_goal_pub.publish(Bool(data=False))
 
     def _on_goal_pose(self, msg: PoseStamped) -> None:
         pos = msg.pose.position
@@ -294,6 +417,7 @@ class UlvnLoGoNavPlannerNode(Node):
         if self._auto_goal_reached:
             self._auto_goal_reached = False
             self.goal_reached = False
+            self.reached_goal_pub.publish(Bool(data=False))
 
     def _on_reached_goal(self, msg: Bool) -> None:
         self.goal_reached = bool(msg.data)
@@ -406,6 +530,7 @@ class UlvnLoGoNavPlannerNode(Node):
             return
         msg = self._latest_image_msg
         self._has_new_image = False
+        stamp = msg.header.stamp
 
         try:
             obs_pil = ros_image_to_pil(msg)
@@ -420,14 +545,14 @@ class UlvnLoGoNavPlannerNode(Node):
             self._context_queue.append(obs_pil)
 
         if self.stop_on_goal_reached and self.goal_reached:
-            self.waypoint_pub.publish(self._zero_waypoint_msg())
+            self._publish_zero_stop(stamp)
             return
 
         resolved_goal = self._resolve_goal_in_base_frame()
         if resolved_goal is None:
             if self._active_goal_kind is not None:
                 # Goal exists but failed TF lookup or timed out -> command safe zero stop
-                self.waypoint_pub.publish(self._zero_waypoint_msg())
+                self._publish_zero_stop(stamp)
             return
 
         gx_m, gy_m, gyaw_rad = resolved_goal
@@ -439,7 +564,7 @@ class UlvnLoGoNavPlannerNode(Node):
             self.reached_goal_pub.publish(Bool(data=True))
             self.distance_pub.publish(Float32(data=float(dist_m)))
             if self.stop_on_goal_reached:
-                self.waypoint_pub.publish(self._zero_waypoint_msg())
+                self._publish_zero_stop(stamp)
                 return
 
         if len(self._context_queue) < self.runtime.context_size + 1:
@@ -456,9 +581,8 @@ class UlvnLoGoNavPlannerNode(Node):
         wp_idx = min(max(0, self.waypoint_idx), raw_actions.shape[1] - 1)
         chosen = raw_actions[0, wp_idx].astype(np.float32, copy=True)
 
-        metric_scale = self.max_v / self.frame_rate
-        if self.runtime.normalize:
-            chosen[:2] *= metric_scale
+        metric_scale = self._compute_metric_scale()
+        chosen[:2] *= metric_scale
 
         if self.publish_4d_waypoint and chosen.shape[0] >= 4:
             wp_data = [float(chosen[0]), float(chosen[1]), float(chosen[2]), float(chosen[3])]
@@ -466,15 +590,17 @@ class UlvnLoGoNavPlannerNode(Node):
             wp_data = [float(chosen[0]), float(chosen[1])]
         self.waypoint_pub.publish(Float32MultiArray(data=wp_data))
 
+        # Publish full 8-waypoint metric trajectory with predicted headings for TrajectoryController
+        self.trajectory_pub.publish(self._build_path_msg(raw_actions[0], metric_scale, stamp))
+
         flat_xy = pred.actions[0].reshape(-1).astype(np.float32)
         self.sampled_actions_pub.publish(
             Float32MultiArray(data=[0.0, *[float(v) for v in flat_xy]])
         )
         self.distance_pub.publish(Float32(data=float(pred.distance)))
 
-        stamp = msg.header.stamp
         if self.trajectory_marker_pub.get_subscription_count() > 0:
-            traj_xy = pred.actions[0] * metric_scale if self.runtime.normalize else pred.actions[0]
+            traj_xy = pred.actions[0] * metric_scale
             self.trajectory_marker_pub.publish(self._build_trajectory_marker(traj_xy, stamp))
         if self.local_goal_marker_pub.get_subscription_count() > 0:
             self.local_goal_marker_pub.publish(self._build_goal_marker(gx_m, gy_m, stamp))
